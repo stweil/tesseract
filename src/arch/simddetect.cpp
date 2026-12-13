@@ -176,6 +176,8 @@ bool SIMDDetect::avx512VNNI_available_;
 bool SIMDDetect::fma_available_;
 // If true, then SSe4.1 has been detected.
 bool SIMDDetect::sse_available_;
+// If true, then the program was built for WebAssembly with relaxed SIMD.
+bool SIMDDetect::wasm_relaxed_simd_available_;
 #endif
 
 #if defined(HAVE_FRAMEWORK_ACCELERATE)
@@ -381,6 +383,10 @@ SIMDDetect::SIMDDetect() {
   // was built with SIMD only runs where SIMD is supported.
   sse_available_ = true;
 #endif
+#if defined(__EMSCRIPTEN__) && defined(HAVE_WASM_RELAXED_SIMD)
+  // The same is true for relaxed SIMD.
+  wasm_relaxed_simd_available_ = true;
+#endif
 
 #if defined(HAVE_NEON) && !defined(__aarch64__)
 #  if defined(HAVE_ANDROID_GETCPUFAMILY)
@@ -473,6 +479,11 @@ SIMDDetect::SIMDDetect() {
   } else if (avx_available_) {
     // AVX detected.
     SetDotProduct(DotProductAVX, &IntSimdMatrix::intSimdMatrixSSE);
+#endif
+#if defined(HAVE_WASM_RELAXED_SIMD)
+  } else if (wasm_relaxed_simd_available_) {
+    // WebAssembly with relaxed SIMD. The other functions use the SSE code.
+    SetDotProduct(DotProductSSE, &IntSimdMatrix::intSimdMatrixWASMRelaxed);
 #endif
 #if defined(HAVE_SSE4_1)
   } else if (sse_available_) {
