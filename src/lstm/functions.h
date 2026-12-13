@@ -43,37 +43,43 @@ extern const TFloat LogisticTable[];
 
 // Non-linearity (sigmoid) functions with cache tables and clipping.
 inline TFloat Tanh(TFloat x) {
-  if (x < 0) {
-    return -Tanh(-x);
+  // No recursion for negative values: clang does not inline a recursive
+  // function.
+  const bool negative = x < 0;
+  if (negative) {
+    x = -x;
   }
   // Clip before the conversion to unsigned: converting a value which does not
   // fit is undefined (g++ raises FE_INVALID, which the CLI traps), and a large
   // x can come from the weights and scales of an untrusted model.
-  if (x >= (kTableSize - 1) / kScaleFactor) {
-    return 1;
+  TFloat result = 1;
+  if (x < (kTableSize - 1) / kScaleFactor) {
+    x *= kScaleFactor;
+    auto index = static_cast<unsigned>(x);
+    TFloat tanh_i0 = TanhTable[index];
+    TFloat tanh_i1 = TanhTable[index + 1];
+    // Linear interpolation.
+    result = tanh_i0 + (tanh_i1 - tanh_i0) * (x - index);
   }
-  x *= kScaleFactor;
-  auto index = static_cast<unsigned>(x);
-  TFloat tanh_i0 = TanhTable[index];
-  TFloat tanh_i1 = TanhTable[index + 1];
-  // Linear interpolation.
-  return tanh_i0 + (tanh_i1 - tanh_i0) * (x - index);
+  return negative ? -result : result;
 }
 
 inline TFloat Logistic(TFloat x) {
-  if (x < 0) {
-    return 1 - Logistic(-x);
+  const bool negative = x < 0;
+  if (negative) {
+    x = -x;
   }
   // Clip before the conversion to unsigned, see Tanh() above.
-  if (x >= (kTableSize - 1) / kScaleFactor) {
-    return 1;
+  TFloat result = 1;
+  if (x < (kTableSize - 1) / kScaleFactor) {
+    x *= kScaleFactor;
+    auto index = static_cast<unsigned>(x);
+    TFloat l0 = LogisticTable[index];
+    TFloat l1 = LogisticTable[index + 1];
+    // Linear interpolation.
+    result = l0 + (l1 - l0) * (x - index);
   }
-  x *= kScaleFactor;
-  auto index = static_cast<unsigned>(x);
-  TFloat l0 = LogisticTable[index];
-  TFloat l1 = LogisticTable[index + 1];
-  // Linear interpolation.
-  return l0 + (l1 - l0) * (x - index);
+  return negative ? 1 - result : result;
 }
 
 // Non-linearity (sigmoid) functions and their derivatives.
