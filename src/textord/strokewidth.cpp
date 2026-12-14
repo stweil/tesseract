@@ -1098,6 +1098,31 @@ static void List3rdNeighbours(const BLOBNBOX *blob, BLOBNBOX_CLIST *neighbours) 
   }
 }
 
+// Helper returns true if the blob has a neighbour above or below which is
+// nearer than max_gap and which is not likely to be another part of the same
+// character. Two blobs are likely to be parts of one character if they are
+// together not much higher than wide, like the stacked parts of a Hangul
+// syllable. Such a pair says nothing about the direction of the text.
+static bool HasVerticalTextNeighbour(const BLOBNBOX *blob, int max_gap) {
+  const TBOX &box = blob->bounding_box();
+  for (BlobNeighbourDir dir : {BND_ABOVE, BND_BELOW}) {
+    const BLOBNBOX *neighbour = blob->neighbour(dir);
+    if (neighbour == nullptr) {
+      continue;
+    }
+    const TBOX &neighbour_box = neighbour->bounding_box();
+    if (box.y_gap(neighbour_box) >= max_gap) {
+      continue;
+    }
+    TBOX both(box);
+    both += neighbour_box;
+    if (both.height() > both.width() * kCJKAspectRatio) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Helper to count the evidence for verticalness or horizontalness
 // in a list of neighbours.
 static void CountNeighbourGaps(bool debug, BLOBNBOX_CLIST *neighbours, int *pure_h_count,
@@ -1119,7 +1144,7 @@ static void CountNeighbourGaps(bool debug, BLOBNBOX_CLIST *neighbours, int *pure
       if (debug) {
         tprintf("Horz at:");
       }
-    } else if (v_max < h_min) {
+    } else if (v_max < h_min && HasVerticalTextNeighbour(blob, h_min)) {
       // Vertical gaps are clear winners. Clear a pure vertical.
       ++*pure_v_count;
       if (debug) {
