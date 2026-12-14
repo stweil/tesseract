@@ -30,6 +30,7 @@
 #include "tabvector.h"
 
 #include <algorithm>
+#include <vector>
 
 namespace tesseract {
 
@@ -56,6 +57,41 @@ const double kMaxNonLineDensity = 0.25;
 const double kMaxStaveHeight = 1.0;
 // Minimum fraction of pixels in a music rectangle connected to the staves.
 const double kMinMusicPixelFraction = 0.75;
+// Max size of the brick which closes up small holes before the search for
+// lines, as a fraction of the median height of the connected components.
+// A larger brick joins the letters and the lines of small print, which is
+// then found as lines.
+const double kMaxClosingFraction = 0.3;
+// Min width and height of a connected component which counts for the median
+// height. Smaller ones are noise.
+const int kMinComponentSize = 3;
+
+// Returns the median height of the connected components of pix which are not
+// noise, or 0 if there are none. For a page of text this is close to the
+// x-height.
+static int MedianComponentHeight(Image pix) {
+  Boxa *boxa = pixConnCompBB(pix, 8);
+  if (boxa == nullptr) {
+    return 0;
+  }
+  std::vector<int> heights;
+  const int num_boxes = boxaGetCount(boxa);
+  heights.reserve(num_boxes);
+  for (int i = 0; i < num_boxes; ++i) {
+    l_int32 width, height;
+    boxaGetBoxGeometry(boxa, i, nullptr, nullptr, &width, &height);
+    if (width >= kMinComponentSize && height >= kMinComponentSize) {
+      heights.push_back(height);
+    }
+  }
+  boxaDestroy(&boxa);
+  if (heights.empty()) {
+    return 0;
+  }
+  auto median = heights.begin() + heights.size() / 2;
+  std::nth_element(heights.begin(), median, heights.end());
+  return *median;
+}
 
 // Erases the unused blobs from the line_pix image, taking into account
 // whether this was a horizontal or vertical line set.
@@ -466,6 +502,14 @@ static void GetLineMasks(int resolution, Image src_pix, Image *pix_vline, Image 
             max_line_width, min_line_length);
   }
   int closing_brick = max_line_width / 3;
+  // The sizes above assume text of a usual size for the resolution. Small
+  // print, for example of a newspaper, needs a smaller brick.
+  const int median_height = MedianComponentHeight(src_pix);
+  if (median_height > 0) {
+    const int max_closing_brick =
+        std::max(1, static_cast<int>(median_height * kMaxClosingFraction));
+    closing_brick = std::min(closing_brick, max_closing_brick);
+  }
 
   // Close up small holes, making it less likely that false alarms are found
   // in thickened text (as it will become more solid) and also smoothing over
