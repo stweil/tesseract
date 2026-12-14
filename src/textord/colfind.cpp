@@ -92,7 +92,7 @@ ColumnFinder::ColumnFinder(int gridsize, const ICOORD &bleft, const ICOORD &trig
     , stroke_width_(nullptr)
     , part_grid_(gridsize, bleft, tright)
     , nontext_map_(nullptr)
-    , projection_(resolution)
+    , projection_(resolution, gridsize)
     , denorm_(nullptr)
     , equation_detect_(nullptr) {
   TabVector_IT h_it(&horizontal_lines_);

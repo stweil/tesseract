@@ -46,12 +46,16 @@ const int kMaxTabStopOverrun = 6;
 // The gradients are measured up to 3 pixels from the edge of a box, and the
 // map is smoothed over 3 pixels.
 const int kProjectionMargin = 4;
+// Min size of a text line in projection pixels. With less, the gaps between
+// the text lines of small print get lost in the projection map.
+const int kMinProjectionLineSize = 9;
 
 namespace tesseract {
 
-TextlineProjection::TextlineProjection(int resolution) : x_origin_(0), y_origin_(0), pix_(nullptr) {
-  // The projection map should be about 100 ppi, whatever the input.
-  scale_factor_ = IntCastRounded(resolution / 100.0);
+TextlineProjection::TextlineProjection(int resolution, int line_size)
+    : x_origin_(0), y_origin_(0), pix_(nullptr) {
+  // The projection map should be about 100 ppi, but finer for small print.
+  scale_factor_ = std::min(IntCastRounded(resolution / 100.0), line_size / kMinProjectionLineSize);
   if (scale_factor_ < 1) {
     scale_factor_ = 1;
   }

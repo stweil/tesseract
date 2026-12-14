@@ -33,8 +33,9 @@ class ColPartition;
 class TESS_API TextlineProjection {
 public:
   // The down-scaling factor is computed to obtain a projection resolution
-  // of about 100 dpi, whatever the input.
-  explicit TextlineProjection(int resolution);
+  // of about 100 dpi, or more if that is needed to keep the text lines
+  // of the given line_size (in pixels of the input) apart.
+  TextlineProjection(int resolution, int line_size);
   ~TextlineProjection();
 
   // Build the projection profile given the input_block containing lists of
