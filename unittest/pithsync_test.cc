@@ -14,7 +14,7 @@
 
 #include "include_gunit.h"
 
-#include <leptonica/allheaders.h>
+#include <allheaders.h>
 
 #include <cstdint>  // for INT16_MAX
 #include <string>
