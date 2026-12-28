@@ -87,6 +87,13 @@ time.
    The same command with the weights of step 3 gives a file without the
    branch for images, with which Tesseract finds lines only.
 
+6. Optional: add the scales which Tesseract needs to run the network with
+   8 bit integers (`-c textord_neural_lines_int=1`), which is faster. They
+   are measured on every eighth page of the training data:
+
+       ./calibrate.py neural_lines_images.pt neural_lines.bin \
+           neural_lines_int.bin data
+
 Training on a GPU does not give the same weights bit for bit each time.
 `export.py` gives the same file for the same weights.
 

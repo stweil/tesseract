@@ -1028,6 +1028,7 @@ public:
   BOOL_VAR_H(textord_neural_lines);
   STRING_VAR_H(textord_neural_lines_model);
   INT_VAR_H(textord_neural_lines_debug);
+  BOOL_VAR_H(textord_neural_lines_int);
   BOOL_VAR_H(textord_auto_columns);
   BOOL_VAR_H(poly_allow_detailed_fx);
   BOOL_VAR_H(tessedit_init_config_only);

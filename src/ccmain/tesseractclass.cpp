@@ -421,6 +421,9 @@ Tesseract::Tesseract()
                     this->params())
     , INT_MEMBER(textord_neural_lines_debug, 0,
                  "Debug level of the line detection network", this->params())
+    , BOOL_MEMBER(textord_neural_lines_int, false,
+                  "Run the line detection network with 8 bit integers",
+                  this->params())
     , BOOL_MEMBER(textord_auto_columns, false,
                  "Automatically detect and split multi-column (newspaper) "
                  "layouts, recognising each column independently and merging "

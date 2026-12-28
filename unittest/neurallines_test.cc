@@ -358,6 +358,147 @@ TEST_F(NeuralLinesTest, JoinLinesNotInColumn) {
   pixDestroy(&pix);
 }
 
+// Returns the next of a row of numbers in [0, 1) which look random.
+static float NextRandom(uint32_t *state) {
+  *state = *state * 1664525u + 1013904223u;
+  return (*state >> 8) * (1.0f / 16777216.0f);
+}
+
+// A convolution with 8 bit integers gives nearly what the one with float
+// gives.
+TEST_F(NeuralLinesTest, IntConvolution) {
+  for (int stride = 1; stride <= 2; ++stride) {
+    uint32_t state = 1;
+    NeuralConv conv;
+    conv.out_channels = 7;
+    conv.in_channels = 5;
+    conv.stride = stride;
+    conv.weights.resize(7 * 5 * 9);
+    for (float &w : conv.weights) {
+      w = NextRandom(&state) - 0.5f;
+    }
+    conv.bias.resize(7);
+    for (float &b : conv.bias) {
+      b = NextRandom(&state) - 0.5f;
+    }
+    // The input comes from two layers with different steps.
+    const std::vector<float> in_steps = {0.02f, 0.02f, 0.02f, 0.05f, 0.05f};
+    NeuralPlanes input(5, 6, 8);
+    NeuralBytes bytes;
+    bytes.Resize(5, 6, 8);
+    for (int c = 0; c < 5; ++c) {
+      for (int y = 0; y < 6; ++y) {
+        for (int x = 0; x < 8; ++x) {
+          const int value = static_cast<int>(NextRandom(&state) * 128);
+          bytes.Pixel(y, x)[c] = value;
+          input.Row(c, y)[x] = value * in_steps[c];
+        }
+      }
+    }
+    NeuralPlanes expected;
+    conv.Forward({&input}, &expected);
+    float largest = 0.0f;
+    for (int c = 0; c < 7; ++c) {
+      for (int y = 0; y < expected.height(); ++y) {
+        for (int x = 0; x < expected.width(); ++x) {
+          largest = std::max(largest, expected.Row(c, y)[x]);
+        }
+      }
+    }
+    ASSERT_GT(largest, 0.0f);
+    const float out_step = largest / 127;
+    NeuralIntConv int_conv;
+    int_conv.Init(conv, in_steps, out_step);
+    NeuralBytes output;
+    int_conv.Forward(bytes, &output, nullptr);
+    ASSERT_EQ(output.channels(), 7);
+    ASSERT_EQ(output.height(), expected.height());
+    ASSERT_EQ(output.width(), expected.width());
+    // Without a ReLU the result is float.
+    conv.relu = false;
+    NeuralPlanes expected_values;
+    conv.Forward({&input}, &expected_values);
+    int_conv.Init(conv, in_steps, 0.0f);
+    NeuralPlanes values;
+    int_conv.Forward(bytes, nullptr, &values);
+    ASSERT_EQ(values.channels(), 7);
+    for (int c = 0; c < 7; ++c) {
+      for (int y = 0; y < expected.height(); ++y) {
+        for (int x = 0; x < expected.width(); ++x) {
+          EXPECT_NEAR(output.Pixel(y, x)[c] * out_step, expected.Row(c, y)[x],
+                      0.02f * largest);
+          EXPECT_NEAR(values.Row(c, y)[x], expected_values.Row(c, y)[x],
+                      0.02f * largest);
+        }
+      }
+    }
+  }
+}
+
+// The size is doubled with integers as with float, and the channels of the
+// second input follow.
+TEST_F(NeuralLinesTest, UpsampleBytes) {
+  uint32_t state = 7;
+  NeuralPlanes input(2, 3, 4);
+  NeuralBytes bytes;
+  bytes.Resize(2, 3, 4);
+  for (int c = 0; c < 2; ++c) {
+    for (int y = 0; y < 3; ++y) {
+      for (int x = 0; x < 4; ++x) {
+        const int value = static_cast<int>(NextRandom(&state) * 128);
+        bytes.Pixel(y, x)[c] = value;
+        input.Row(c, y)[x] = value;
+      }
+    }
+  }
+  NeuralBytes skip;
+  skip.Resize(1, 6, 8);
+  for (int y = 0; y < 6; ++y) {
+    for (int x = 0; x < 8; ++x) {
+      skip.Pixel(y, x)[0] = y * 8 + x;
+    }
+  }
+  NeuralPlanes expected;
+  NeuralUpsample2(input, &expected);
+  NeuralBytes output;
+  NeuralUpsampleBytes2(bytes, &skip, &output);
+  ASSERT_EQ(output.channels(), 3);
+  ASSERT_EQ(output.height(), 6);
+  ASSERT_EQ(output.width(), 8);
+  for (int y = 0; y < 6; ++y) {
+    for (int x = 0; x < 8; ++x) {
+      for (int c = 0; c < 2; ++c) {
+        EXPECT_NEAR(output.Pixel(y, x)[c], expected.Row(c, y)[x], 0.51f);
+      }
+      EXPECT_EQ(output.Pixel(y, x)[2], y * 8 + x);
+    }
+  }
+}
+
+// The whole network runs with 8 bit integers if it has the scales for them.
+TEST_F(NeuralLinesTest, IntNetwork) {
+  NeuralLineNet net;
+  EXPECT_FALSE(
+      net.SetLayers(ConstantLayers(2.0f), 16.0f, std::vector<float>(5, 1.0f)));
+  for (float output : {2.0f, -2.0f}) {
+    ASSERT_TRUE(net.SetLayers(ConstantLayers(output), 16.0f,
+                              std::vector<float>(18, 1.0f)));
+    EXPECT_FALSE(net.use_int());
+    net.set_use_int(true);
+    EXPECT_TRUE(net.use_int());
+    std::vector<float> image(32 * 48, 0.5f);
+    std::vector<uint8_t> mask;
+    net.Forward(image.data(), 32, 48, 0.5f, &mask);
+    ASSERT_EQ(mask.size(), 32u * 48u);
+    EXPECT_EQ(std::count(mask.begin(), mask.end(), 1),
+              output > 0 ? 32 * 48 : 0);
+  }
+  // Without the scales it stays with float.
+  ASSERT_TRUE(net.SetLayers(ConstantLayers(2.0f), 16.0f));
+  net.set_use_int(true);
+  EXPECT_FALSE(net.use_int());
+}
+
 TEST_F(NeuralLinesTest, ReadingOrderOfNothing) {
   std::vector<NeuralLine> lines;
   EXPECT_TRUE(NeuralOrderLines(&lines).empty());

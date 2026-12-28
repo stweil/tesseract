@@ -16,6 +16,8 @@
 #ifndef TESSERACT_TEXTORD_NEURALLINES_H_
 #define TESSERACT_TEXTORD_NEURALLINES_H_
 
+#include "tesstypes.h" // for TFloat
+
 #include <tesseract/export.h>
 
 #include <cstdint>
@@ -26,6 +28,8 @@
 struct Pix;
 
 namespace tesseract {
+
+struct IntSimdMatrix;
 
 // A grid of float values with several channels and a border of one zero
 // pixel on all sides, which is the padding of the 3x3 convolutions.
@@ -88,6 +92,81 @@ struct TESS_API NeuralConv {
 // PyTorch does it.
 TESS_API void NeuralUpsample2(const NeuralPlanes &input, NeuralPlanes *output);
 
+// A grid of 8 bit integers with several channels and a border of one zero
+// pixel on all sides. The channels of a pixel lie side by side.
+class TESS_API NeuralBytes {
+public:
+  // Sets the size and fills everything with zero.
+  void Resize(int channels, int height, int width);
+  int channels() const {
+    return channels_;
+  }
+  int height() const {
+    return height_;
+  }
+  int width() const {
+    return width_;
+  }
+  // Pointer to the channels of the pixel (y, x). y may be -1 to height and
+  // x may be -1 to width.
+  int8_t *Pixel(int y, int x) {
+    return &data_[(static_cast<size_t>(y + 1) * stride_ + (x + 1)) * channels_];
+  }
+  const int8_t *Pixel(int y, int x) const {
+    return &data_[(static_cast<size_t>(y + 1) * stride_ + (x + 1)) * channels_];
+  }
+
+private:
+  int channels_ = 0;
+  int height_ = 0;
+  int width_ = 0;
+  size_t stride_ = 0;
+  std::vector<int8_t> data_;
+};
+
+// A NeuralConv which computes with 8 bit integers: the weights, and the
+// values of the input and of the output, which are 0 to 127.
+class TESS_API NeuralIntConv {
+public:
+  // Takes the weights of conv. A step of the integers of input channel i
+  // stands for in_steps[i], a step of the output for out_step. Without a
+  // ReLU the output is float, and out_step is not used.
+  void Init(const NeuralConv &conv, const std::vector<float> &in_steps,
+            float out_step);
+  // Runs the convolution. The result goes to bytes if a ReLU follows, else
+  // to planes. The other one may be nullptr.
+  void Forward(const NeuralBytes &input, NeuralBytes *bytes,
+               NeuralPlanes *planes) const;
+
+private:
+  int out_channels_ = 0;
+  int in_channels_ = 0;
+  int kernel_ = 3;
+  int stride_ = 1;
+  bool relu_ = true;
+  // A row for each output: [ky][kx][in], and a zero where the functions for
+  // the dot products expect a bias.
+  std::vector<int8_t> weights_;
+  // The same in the order which the functions of simd_ need.
+  std::vector<int8_t> shaped_weights_;
+  // Factor which makes steps of the output from the sum of an output.
+  std::vector<TFloat> scales_;
+  // In steps of the output.
+  std::vector<float> bias_;
+  const IntSimdMatrix *simd_ = nullptr;
+};
+
+// Makes integers of the values: value / step, at most 127.
+TESS_API void NeuralQuantize(const NeuralPlanes &input, float step,
+                             NeuralBytes *output);
+
+// Doubles the size as NeuralUpsample2 does. If skip is not nullptr, it must
+// have the size of the output, and its channels follow the enlarged ones in
+// each pixel of the output.
+TESS_API void NeuralUpsampleBytes2(const NeuralBytes &input,
+                                   const NeuralBytes *skip,
+                                   NeuralBytes *output);
+
 // The network: a small U-Net. A grey image goes in, and for each pixel a
 // value comes out, which is positive on the shrunk core of a text line. A
 // network may have a branch for images, which starts at the smallest stage
@@ -99,7 +178,18 @@ public:
   // Loads the weights. Returns false and reports the reason on failure.
   bool Load(const std::string &filename);
   // Uses the given layers (for tests). Returns false if they do not fit.
-  bool SetLayers(std::vector<NeuralConv> &&layers, float line_height);
+  // full_scales is empty or has for each layer the value which the largest
+  // 8 bit integer stands for in its output (not used without a ReLU).
+  bool SetLayers(std::vector<NeuralConv> &&layers, float line_height,
+                 const std::vector<float> &full_scales = {});
+  // Computes with 8 bit integers from now on, if use_int is true and the
+  // model has the scales for that.
+  void set_use_int(bool use_int) {
+    use_int_ = use_int && !int_layers_.empty();
+  }
+  bool use_int() const {
+    return use_int_;
+  }
   bool loaded() const {
     return !layers_.empty();
   }
@@ -120,6 +210,13 @@ public:
 
 private:
   bool CheckLayers() const;
+  // Makes int_layers_. Returns false if full_scales does not fit.
+  bool MakeIntLayers(const std::vector<float> &full_scales);
+  // The rest of ForwardBand with 8 bit integers. first is the output of the
+  // first convolution.
+  void ForwardBandInt(const NeuralPlanes &first, int height, int width,
+                      float threshold, uint8_t *mask,
+                      uint8_t *image_mask) const;
   // Runs the network on a band of rows and writes height x width mask values,
   // and those for the images unless image_mask is nullptr.
   void ForwardBand(const float *image, int height, int width, float threshold,
@@ -127,6 +224,11 @@ private:
   // Order: e1 (2), e2 (2), e3 (3), e4 (3), d3 (2), d2 (2), d1 (2), head (2),
   // and for images (4), which follow e4.
   std::vector<NeuralConv> layers_;
+  // The same layers for 8 bit integers, without the first one, or empty.
+  std::vector<NeuralIntConv> int_layers_;
+  // Value of a step of the integers which the first convolution gives.
+  float first_step_ = 0.0f;
+  bool use_int_ = false;
   float line_height_ = 16.0f;
 };
 
