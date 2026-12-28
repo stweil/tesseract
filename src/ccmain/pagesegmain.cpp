@@ -406,6 +406,13 @@ bool Tesseract::NeuralSegmentPage(PageSegMode pageseg_mode,
     }
     neural_line_finder_ = std::move(finder);
   }
+  neural_line_finder_->net().set_use_int(textord_neural_lines_int);
+  if (textord_neural_lines_int && !neural_line_finder_->net().use_int()) {
+    tprintf(
+        "Warning: the line detection model has no scales for 8 bit "
+        "integers\n");
+    textord_neural_lines_int.set_value(false);
+  }
   std::vector<NeuralLine> lines;
   std::vector<NeuralImage> images;
   const auto start_time = std::chrono::steady_clock::now();

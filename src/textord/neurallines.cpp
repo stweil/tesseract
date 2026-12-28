@@ -22,7 +22,7 @@
 //
 // File format of the weights (all values little endian):
 //   8 bytes  "TessNLin"
-//   uint32   version (1)
+//   uint32   version (1 or 2)
 //   float32  height of a text line in the input of the network, in pixels
 //   uint32   number of convolutions (18)
 //   for each convolution:
@@ -31,9 +31,15 @@
 //     float32  weights [output][input][ky][kx], with batch normalization
 //              folded in
 //     float32  bias [output]
+//   only in version 2, which can also run with 8 bit integers:
+//     uint32   number of convolutions
+//     float32  for each convolution the value which the largest integer
+//              stands for in its output (0 if no ReLU follows)
 
 #include "neurallines.h"
 
+#include "intsimdmatrix.h"
+#include "matrix.h"   // for GENERIC_2D_ARRAY
 #include "serialis.h" // for TFile
 #include "tprintf.h"
 
@@ -254,6 +260,181 @@ void NeuralUpsample2(const NeuralPlanes &input, NeuralPlanes *output) {
   }
 }
 
+void NeuralBytes::Resize(int channels, int height, int width) {
+  channels_ = channels;
+  height_ = height;
+  width_ = width;
+  stride_ = static_cast<size_t>(width) + 2;
+  data_.assign(static_cast<size_t>(channels) * (height + 2) * stride_, 0);
+}
+
+// Returns the integer for a value in steps: 0 to 127.
+static inline int8_t ToByte(float value) {
+  return value >= INT8_MAX ? INT8_MAX
+         : value > 0.0f    ? static_cast<int8_t>(value + 0.5f)
+                           : 0;
+}
+
+void NeuralIntConv::Init(const NeuralConv &conv,
+                         const std::vector<float> &in_steps, float out_step) {
+  out_channels_ = conv.out_channels;
+  in_channels_ = conv.in_channels;
+  kernel_ = conv.kernel;
+  stride_ = conv.stride;
+  relu_ = conv.relu;
+  const int ksq = kernel_ * kernel_;
+  const int num_in = ksq * in_channels_;
+  const float unit = relu_ ? out_step : 1.0f;
+  GENERIC_2D_ARRAY<int8_t> w(out_channels_, num_in + 1, 0);
+  scales_.assign(out_channels_, 0);
+  bias_.resize(out_channels_);
+  weights_.clear();
+  std::vector<float> row(num_in);
+  for (int oc = 0; oc < out_channels_; ++oc) {
+    // The weights times the steps of their inputs give the sum for integer
+    // inputs. Each output has its own scale for them.
+    float max_abs = 0.0f;
+    for (int ic = 0; ic < in_channels_; ++ic) {
+      const float *src =
+          &conv.weights[(static_cast<size_t>(oc) * in_channels_ + ic) * ksq];
+      for (int k = 0; k < ksq; ++k) {
+        const float value = src[k] * in_steps[ic];
+        row[k * in_channels_ + ic] = value;
+        max_abs = std::max(max_abs, std::fabs(value));
+      }
+    }
+    const float scale = max_abs > 0.0f ? max_abs / INT8_MAX : 1.0f;
+    for (int j = 0; j < num_in; ++j) {
+      w[oc][j] = static_cast<int8_t>(std::lround(row[j] / scale));
+    }
+    weights_.insert(weights_.end(), w[oc], w[oc] + num_in + 1);
+    scales_[oc] = scale / unit;
+    bias_[oc] = conv.bias[oc] / unit;
+  }
+  shaped_weights_.clear();
+  simd_ = IntSimdMatrix::intSimdMatrix;
+  if (simd_ != nullptr && simd_->matrixDotVectorFunction != nullptr) {
+    int32_t rounded_num_out = 0;
+    simd_->Init(w, shaped_weights_, rounded_num_out);
+    scales_.resize(rounded_num_out, 0);
+  } else {
+    simd_ = nullptr;
+  }
+}
+
+void NeuralIntConv::Forward(const NeuralBytes &input, NeuralBytes *bytes,
+                            NeuralPlanes *planes) const {
+  const int height = (input.height() - 1) / stride_ + 1;
+  const int width = (input.width() - 1) / stride_ + 1;
+  if (relu_) {
+    bytes->Resize(out_channels_, height, width);
+  } else {
+    planes->Resize(out_channels_, height, width);
+  }
+  const int num_in = kernel_ * kernel_ * in_channels_;
+  const size_t row_bytes = static_cast<size_t>(kernel_) * in_channels_;
+  // The inputs of one output pixel. The functions for the dot products read
+  // whole groups of inputs, so there are zeros behind them.
+  std::vector<int8_t> u(IntSimdMatrix::Roundup(num_in, 128) + 128, 0);
+  std::vector<TFloat> v(scales_.size() + 16);
+  // SIMDDetect::Update() can select other functions after Init.
+  const bool use_simd =
+      simd_ != nullptr && simd_ == IntSimdMatrix::intSimdMatrix;
+  for (int y = 0; y < height; ++y) {
+    for (int x = 0; x < width; ++x) {
+      if (kernel_ == 3) {
+        for (int ky = 0; ky < 3; ++ky) {
+          memcpy(u.data() + ky * row_bytes,
+                 input.Pixel(y * stride_ + ky - 1, x * stride_ - 1), row_bytes);
+        }
+      } else {
+        memcpy(u.data(), input.Pixel(y * stride_, x * stride_), row_bytes);
+      }
+      if (use_simd) {
+        simd_->matrixDotVectorFunction(out_channels_, num_in + 1,
+                                       shaped_weights_.data(), scales_.data(),
+                                       u.data(), v.data());
+      } else {
+        for (int oc = 0; oc < out_channels_; ++oc) {
+          const int8_t *w = &weights_[static_cast<size_t>(oc) * (num_in + 1)];
+          int total = 0;
+          for (int j = 0; j < num_in; ++j) {
+            total += w[j] * u[j];
+          }
+          v[oc] = total * scales_[oc];
+        }
+      }
+      if (relu_) {
+        int8_t *out = bytes->Pixel(y, x);
+        for (int oc = 0; oc < out_channels_; ++oc) {
+          out[oc] = ToByte(static_cast<float>(v[oc]) + bias_[oc]);
+        }
+      } else {
+        for (int oc = 0; oc < out_channels_; ++oc) {
+          planes->Row(oc, y)[x] = static_cast<float>(v[oc]) + bias_[oc];
+        }
+      }
+    }
+  }
+}
+
+void NeuralQuantize(const NeuralPlanes &input, float step,
+                    NeuralBytes *output) {
+  const int channels = input.channels();
+  output->Resize(channels, input.height(), input.width());
+  const float factor = 1.0f / step;
+  for (int c = 0; c < channels; ++c) {
+    for (int y = 0; y < input.height(); ++y) {
+      const float *row = input.Row(c, y);
+      int8_t *out = output->Pixel(y, 0) + c;
+      for (int x = 0; x < input.width(); ++x) {
+        out[static_cast<size_t>(x) * channels] = ToByte(row[x] * factor);
+      }
+    }
+  }
+}
+
+void NeuralUpsampleBytes2(const NeuralBytes &input, const NeuralBytes *skip,
+                          NeuralBytes *output) {
+  const int height = input.height();
+  const int width = input.width();
+  const int channels = input.channels();
+  const int skip_channels = skip != nullptr ? skip->channels() : 0;
+  output->Resize(channels + skip_channels, height * 2, width * 2);
+  // Two rows mixed, times 4. See NeuralUpsample2.
+  std::vector<int16_t> mixed(static_cast<size_t>(width) * channels);
+  for (int oy = 0; oy < height * 2; ++oy) {
+    const int iy = oy / 2;
+    const int r0 = (oy & 1) ? iy : std::max(iy - 1, 0);
+    const int r1 = (oy & 1) ? std::min(iy + 1, height - 1) : iy;
+    const int f0 = (oy & 1) ? 3 : 1;
+    const int f1 = 4 - f0;
+    const int8_t *TESS_RESTRICT p0 = input.Pixel(r0, 0);
+    const int8_t *TESS_RESTRICT p1 = input.Pixel(r1, 0);
+    int16_t *TESS_RESTRICT m = mixed.data();
+    for (size_t i = 0; i < mixed.size(); ++i) {
+      m[i] = static_cast<int16_t>(f0 * p0[i] + f1 * p1[i]);
+    }
+    for (int x = 0; x < width; ++x) {
+      const int16_t *left =
+          m + static_cast<size_t>(std::max(x - 1, 0)) * channels;
+      const int16_t *mid = m + static_cast<size_t>(x) * channels;
+      const int16_t *right =
+          m + static_cast<size_t>(std::min(x + 1, width - 1)) * channels;
+      int8_t *TESS_RESTRICT out0 = output->Pixel(oy, 2 * x);
+      int8_t *TESS_RESTRICT out1 = output->Pixel(oy, 2 * x + 1);
+      for (int c = 0; c < channels; ++c) {
+        out0[c] = static_cast<int8_t>((left[c] + 3 * mid[c] + 8) >> 4);
+        out1[c] = static_cast<int8_t>((3 * mid[c] + right[c] + 8) >> 4);
+      }
+      if (skip != nullptr) {
+        memcpy(out0 + channels, skip->Pixel(oy, 2 * x), skip_channels);
+        memcpy(out1 + channels, skip->Pixel(oy, 2 * x + 1), skip_channels);
+      }
+    }
+  }
+}
+
 // Reads count values of 4 bytes and swaps them on big endian machines.
 static bool ReadWords(TFile *fp, void *data, size_t count) {
   if (fp->FRead(data, 4, count) != count) {
@@ -283,9 +464,11 @@ bool NeuralLineNet::Load(const std::string &filename) {
   uint32_t num_layers = 0;
   float line_height = 0.0f;
   std::vector<NeuralConv> layers;
+  // Version 2 has the scales for 8 bit integers after the convolutions.
+  std::vector<float> full_scales;
   bool ok =
       fp.FRead(magic, 1, 8) == 8 && memcmp(magic, "TessNLin", 8) == 0 &&
-      ReadWords(&fp, &version, 1) && version == 1 &&
+      ReadWords(&fp, &version, 1) && (version == 1 || version == 2) &&
       ReadWords(&fp, &line_height, 1) && ReadWords(&fp, &num_layers, 1) &&
       (num_layers == kNumLayers || num_layers == kNumLayers + kNumImageLayers);
   for (uint32_t i = 0; ok && i < num_layers; ++i) {
@@ -310,7 +493,15 @@ bool NeuralLineNet::Load(const std::string &filename) {
          ReadWords(&fp, conv.bias.data(), conv.bias.size());
     layers.push_back(std::move(conv));
   }
-  if (!ok || !SetLayers(std::move(layers), line_height)) {
+  if (ok && version == 2) {
+    uint32_t count = 0;
+    ok = ReadWords(&fp, &count, 1) && count == num_layers;
+    if (ok) {
+      full_scales.resize(count);
+      ok = ReadWords(&fp, full_scales.data(), count);
+    }
+  }
+  if (!ok || !SetLayers(std::move(layers), line_height, full_scales)) {
     tprintf(
         "Error: %s is not a line detection model which this version can use\n",
         filename.c_str());
@@ -320,12 +511,60 @@ bool NeuralLineNet::Load(const std::string &filename) {
 }
 
 bool NeuralLineNet::SetLayers(std::vector<NeuralConv> &&layers,
-                              float line_height) {
+                              float line_height,
+                              const std::vector<float> &full_scales) {
   layers_ = std::move(layers);
   line_height_ = line_height;
-  if (!CheckLayers()) {
+  if (!CheckLayers() || !MakeIntLayers(full_scales)) {
     layers_.clear();
+    int_layers_.clear();
+    use_int_ = false;
     return false;
+  }
+  return true;
+}
+
+bool NeuralLineNet::MakeIntLayers(const std::vector<float> &full_scales) {
+  int_layers_.clear();
+  use_int_ = false;
+  if (full_scales.empty()) {
+    return true;
+  }
+  if (full_scales.size() != layers_.size()) {
+    return false;
+  }
+  // Value of a step of the integers of the output of each layer.
+  std::vector<float> steps(layers_.size(), 0.0f);
+  for (size_t i = 0; i < layers_.size(); ++i) {
+    if (layers_[i].relu) {
+      if (!(full_scales[i] > 0.0f) || !std::isfinite(full_scales[i])) {
+        return false;
+      }
+      steps[i] = full_scales[i] / INT8_MAX;
+    }
+  }
+  first_step_ = steps[0];
+  int_layers_.resize(layers_.size());
+  for (size_t i = 1; i < layers_.size(); ++i) {
+    // The layers which give the input: see ForwardBand.
+    std::vector<int> sources;
+    if (i == 10) {
+      sources = {9, 6};
+    } else if (i == 12) {
+      sources = {11, 3};
+    } else if (i == 14) {
+      sources = {13, 1};
+    } else if (i == kNumLayers) {
+      sources = {kImageInput};
+    } else {
+      sources = {static_cast<int>(i) - 1};
+    }
+    std::vector<float> in_steps;
+    for (int source : sources) {
+      in_steps.insert(in_steps.end(), layers_[source].out_channels,
+                      steps[source]);
+    }
+    int_layers_[i].Init(layers_[i], in_steps, steps[i]);
   }
   return true;
 }
@@ -436,6 +675,78 @@ void NeuralLineNet::Forward(const float *image, int height, int width,
   }
 }
 
+// Sets the mask of the images from the output of the branch for images:
+// sigmoid(v) > kImageThreshold.
+static void WriteImageMask(const NeuralPlanes &values, int height, int width,
+                           uint8_t *image_mask) {
+  const float image_limit =
+      std::log(kImageThreshold / (1.0f - kImageThreshold));
+  const int cell_rows = ImageCells(height);
+  const int cell_cols = ImageCells(width);
+  for (int y = 0; y < cell_rows; ++y) {
+    const float *row = values.Row(0, y);
+    uint8_t *m = image_mask + static_cast<size_t>(y) * cell_cols;
+    for (int x = 0; x < cell_cols; ++x) {
+      m[x] = row[x] > image_limit;
+    }
+  }
+}
+
+// Sets the mask of the lines from the output of the last convolution, which
+// has half the size. The first output is the line core.
+// sigmoid(v) > threshold.
+static void WriteLineMask(const NeuralPlanes &values, int height, int width,
+                          float threshold, uint8_t *mask) {
+  NeuralPlanes big;
+  NeuralUpsample2(values, &big);
+  const float t = std::min(std::max(threshold, 1e-6f), 1.0f - 1e-6f);
+  const float limit = std::log(t / (1.0f - t));
+  for (int y = 0; y < height; ++y) {
+    const float *row = big.Row(0, y);
+    uint8_t *m = mask + static_cast<size_t>(y) * width;
+    for (int x = 0; x < width; ++x) {
+      m[x] = row[x] > limit;
+    }
+  }
+}
+
+void NeuralLineNet::ForwardBandInt(const NeuralPlanes &first, int height,
+                                   int width, float threshold, uint8_t *mask,
+                                   uint8_t *image_mask) const {
+  const std::vector<NeuralIntConv> &conv = int_layers_;
+  NeuralBytes tmp, tmp2, a, b, c, d, big;
+  NeuralPlanes values;
+  NeuralQuantize(first, first_step_, &tmp);
+  conv[1].Forward(tmp, &a, nullptr);
+  conv[2].Forward(a, &tmp, nullptr);
+  conv[3].Forward(tmp, &b, nullptr);
+  conv[4].Forward(b, &tmp, nullptr);
+  conv[5].Forward(tmp, &tmp2, nullptr);
+  conv[6].Forward(tmp2, &c, nullptr);
+  conv[7].Forward(c, &tmp, nullptr);
+  conv[8].Forward(tmp, &tmp2, nullptr);
+  conv[9].Forward(tmp2, &d, nullptr);
+  if (image_mask != nullptr) {
+    conv[kNumLayers].Forward(d, &tmp, nullptr);
+    conv[kNumLayers + 1].Forward(tmp, &tmp2, nullptr);
+    conv[kNumLayers + 2].Forward(tmp2, &tmp, nullptr);
+    conv[kNumLayers + 3].Forward(tmp, nullptr, &values);
+    WriteImageMask(values, height, width, image_mask);
+  }
+  NeuralUpsampleBytes2(d, &c, &big);
+  conv[10].Forward(big, &tmp, nullptr);
+  conv[11].Forward(tmp, &c, nullptr);
+  NeuralUpsampleBytes2(c, &b, &big);
+  conv[12].Forward(big, &tmp, nullptr);
+  conv[13].Forward(tmp, &b, nullptr);
+  NeuralUpsampleBytes2(b, &a, &big);
+  conv[14].Forward(big, &tmp, nullptr);
+  conv[15].Forward(tmp, &a, nullptr);
+  conv[16].Forward(a, &tmp, nullptr);
+  conv[17].Forward(tmp, nullptr, &values);
+  WriteLineMask(values, height, width, threshold, mask);
+}
+
 void NeuralLineNet::ForwardBand(const float *image, int height, int width,
                                 float threshold, uint8_t *mask,
                                 uint8_t *image_mask) const {
@@ -453,6 +764,10 @@ void NeuralLineNet::ForwardBand(const float *image, int height, int width,
   NeuralPlanes tmp, tmp2, a, b, c, d, big;
   layers_[0].Forward({&input}, &tmp);
   input.Resize(0, 0, 0);
+  if (use_int_) {
+    ForwardBandInt(tmp, height, width, threshold, mask, image_mask);
+    return;
+  }
   layers_[1].Forward({&tmp}, &a);
   layers_[2].Forward({&a}, &tmp);
   layers_[3].Forward({&tmp}, &b);
@@ -469,17 +784,7 @@ void NeuralLineNet::ForwardBand(const float *image, int height, int width,
     layers_[kNumLayers + 1].Forward({&image_tmp}, &image_tmp2);
     layers_[kNumLayers + 2].Forward({&image_tmp2}, &image_tmp);
     layers_[kNumLayers + 3].Forward({&image_tmp}, &image_tmp2);
-    const float image_limit =
-        std::log(kImageThreshold / (1.0f - kImageThreshold));
-    const int cell_rows = ImageCells(height);
-    const int cell_cols = ImageCells(width);
-    for (int y = 0; y < cell_rows; ++y) {
-      const float *row = image_tmp2.Row(0, y);
-      uint8_t *m = image_mask + static_cast<size_t>(y) * cell_cols;
-      for (int x = 0; x < cell_cols; ++x) {
-        m[x] = row[x] > image_limit;
-      }
-    }
+    WriteImageMask(image_tmp2, height, width, image_mask);
   }
   NeuralUpsample2(d, &big);
   d.Resize(0, 0, 0);
@@ -498,17 +803,7 @@ void NeuralLineNet::ForwardBand(const float *image, int height, int width,
   a.Resize(0, 0, 0);
   layers_[17].Forward({&tmp}, &tmp2);
   tmp.Resize(0, 0, 0);
-  NeuralUpsample2(tmp2, &big);
-  // The first output is the line core. sigmoid(v) > threshold.
-  const float t = std::min(std::max(threshold, 1e-6f), 1.0f - 1e-6f);
-  const float limit = std::log(t / (1.0f - t));
-  for (int y = 0; y < height; ++y) {
-    const float *row = big.Row(0, y);
-    uint8_t *m = mask + static_cast<size_t>(y) * width;
-    for (int x = 0; x < width; ++x) {
-      m[x] = row[x] > limit;
-    }
-  }
+  WriteLineMask(tmp2, height, width, threshold, mask);
 }
 
 namespace {
