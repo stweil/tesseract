@@ -83,6 +83,25 @@ const float kImageGrowth = 1.5f;
 const float kMaxEdgeImageDark = 0.6f;
 // Distance in pixels of the points of the edges of a line.
 const int kPointStep = 24;
+// Two lines side by side are one line if the white gap between their text is
+// narrower than this, in line heights.
+const float kJoinGap = 0.3f;
+// Lines which are further apart than this, in line heights, are not joined.
+const float kJoinDistance = 1.0f;
+// Lines up to this distance, in line heights, show where a column of a table
+// ends and the next one starts.
+const float kColumnDistance = 3.0f;
+// A column goes on in the rows which are at most this many line heights
+// above or below, where a line ends or starts at most kColumnShift line
+// heights to the left or right.
+const float kColumnRows = 2.7f;
+const float kColumnShift = 0.6f;
+// A vertical rule is dark in at least this part of its rows, and a pixel of
+// it is darker than the paper by at least this part of the contrast.
+const float kRuleFill = 0.85f;
+const float kRuleContrast = 0.25f;
+// Text and paper differ by at least this many grey levels.
+const int kMinContrast = 40;
 // The network works on bands of this many rows of the scaled page, with a
 // margin of rows of the neighbouring bands as context. Both are multiples of
 // kSizeUnit. A margin of 4 line heights changes very few lines.
@@ -1111,6 +1130,337 @@ void NeuralFitImages(Pix *grey, int max_growth,
   images->swap(fitted);
 }
 
+namespace {
+
+// An 8 bit grey image.
+struct GreyImage {
+  const l_uint32 *data;
+  int wpl;
+  int width;
+  int height;
+  int At(int x, int y) const {
+    return GET_DATA_BYTE(data + static_cast<size_t>(y) * wpl, x);
+  }
+};
+
+// Returns the mean height of a line.
+float LineHeight(const NeuralLine &line) {
+  double sum = 0.0;
+  for (size_t i = 0; i < line.x.size(); ++i) {
+    sum += line.lower[i] - line.upper[i];
+  }
+  return std::max(1.0f, static_cast<float>(sum / line.x.size()));
+}
+
+// Gets the upper and the lower edge of a line at x.
+void EdgesAt(const NeuralLine &line, float x, float *upper, float *lower) {
+  size_t i = 1;
+  while (i + 1 < line.x.size() && line.x[i] < x) {
+    ++i;
+  }
+  const float x0 = line.x[i - 1];
+  const float x1 = line.x[i];
+  const float t =
+      x1 > x0 ? std::min(1.0f, std::max(0.0f, (x - x0) / (x1 - x0))) : 0.0f;
+  *upper = line.upper[i - 1] + t * (line.upper[i] - line.upper[i - 1]);
+  *lower = line.lower[i - 1] + t * (line.lower[i] - line.lower[i - 1]);
+}
+
+// Gets the grey level of the darkest fiftieth and the median of a histogram.
+// Returns false if there is too little contrast for text.
+bool TextLevels(const int *histogram, int *dark, int *median) {
+  int64_t total = 0;
+  for (int i = 0; i < 256; ++i) {
+    total += histogram[i];
+  }
+  if (total == 0) {
+    return false;
+  }
+  *dark = -1;
+  *median = 255;
+  int64_t count = 0;
+  for (int i = 0; i < 256; ++i) {
+    count += histogram[i];
+    if (*dark < 0 && count * 50 >= total) {
+      *dark = i;
+    }
+    if (count * 2 >= total) {
+      *median = i;
+      break;
+    }
+  }
+  return *median - *dark >= kMinContrast;
+}
+
+// Returns true if a vertical rule runs through the columns [x0, x1) from
+// top to bottom.
+bool HasRule(const GreyImage &grey, int x0, int x1, int top, int bottom,
+             int margin) {
+  x0 = std::max(0, x0 - 2);
+  x1 = std::min(grey.width, x1 + 2);
+  top = std::max(0, top);
+  bottom = std::min(grey.height, bottom);
+  if (x1 <= x0 || bottom <= top) {
+    return false;
+  }
+  int histogram[256] = {};
+  const int left = std::max(0, x0 - margin);
+  const int right = std::min(grey.width, x1 + margin);
+  for (int y = top; y < bottom; y += 2) {
+    for (int x = left; x < right; x += 2) {
+      ++histogram[grey.At(x, y)];
+    }
+  }
+  int dark;
+  int median;
+  if (!TextLevels(histogram, &dark, &median)) {
+    return false;
+  }
+  // A thin rule is grey, not black, and it may lean by a pixel or two.
+  const float level = median - kRuleContrast * (median - dark);
+  const int width = x1 - x0;
+  std::vector<int> filled(width, 0);
+  std::vector<uint8_t> is_dark(width);
+  for (int y = top; y < bottom; ++y) {
+    for (int x = x0; x < x1; ++x) {
+      is_dark[x - x0] = grey.At(x, y) < level;
+    }
+    for (int i = 0; i < width; ++i) {
+      bool any = false;
+      for (int k = std::max(0, i - 2); k <= std::min(width - 1, i + 2); ++k) {
+        any = any || is_dark[k];
+      }
+      filled[i] += any;
+    }
+  }
+  const float needed = kRuleFill * (bottom - top);
+  return std::any_of(filled.begin(), filled.end(),
+                     [needed](int count) { return count > needed; });
+}
+
+// Returns true if b lies to the right of a in the same row, at most
+// max_distance line heights away. a starts left of b.
+bool SideBySide(const NeuralLine &a, float a_height, const NeuralLine &b,
+                float b_height, float max_distance) {
+  if (b.left - a.right > max_distance * a_height || b.right <= a.right) {
+    return false;
+  }
+  const float ratio = a_height / b_height;
+  if (!(ratio > 0.7f && ratio < 1.43f)) {
+    return false;
+  }
+  const float overlap = std::min(a.bottom, b.bottom) - std::max(a.top, b.top);
+  if (overlap < 0.6f * std::min(a.bottom - a.top, b.bottom - b.top)) {
+    return false;
+  }
+  // Not two lines of which one lies over half of the other.
+  return std::min(a.right, b.right) - b.left <=
+         0.5f * std::min(a.right - a.left, b.right - b.left);
+}
+
+// Returns the width of the widest white gap between the text of a and of b
+// where the two lines meet. b lies to the right of a. The gap is endless if
+// a vertical rule runs between the lines or if no text is found there.
+float GapBetween(const GreyImage &grey, const NeuralLine &a, float a_height,
+                 const NeuralLine &b, float b_height) {
+  const float endless = std::numeric_limits<float>::max();
+  const float height = std::min(a_height, b_height);
+  const float zone0 = std::min(a.right, b.left) - 0.3f * height;
+  const float zone1 = std::max(a.right, b.left) + 0.3f * height;
+  if (HasRule(grey, static_cast<int>(zone0), static_cast<int>(zone1) + 1,
+              static_cast<int>(std::min(a.top, b.top) - 0.6f * height),
+              static_cast<int>(std::max(a.bottom, b.bottom) + 0.6f * height),
+              static_cast<int>(3 * height))) {
+    return endless;
+  }
+  const int x0 = std::max(
+      0, static_cast<int>(std::max(std::min(a.left, b.left), zone0 - height)));
+  const int x1 = std::min(
+      grey.width,
+      static_cast<int>(std::min(std::max(a.right, b.right), zone1 + height)) +
+          1);
+  if (x1 <= x0) {
+    return endless;
+  }
+  // The rows of each column in which the small letters of the lines stand.
+  const int width = x1 - x0;
+  const NeuralLine *both[2] = {&a, &b};
+  std::vector<int> band_top[2];
+  std::vector<int> band_bottom[2];
+  int histogram[256] = {};
+  for (int n = 0; n < 2; ++n) {
+    const NeuralLine &line = *both[n];
+    band_top[n].assign(width, 0);
+    band_bottom[n].assign(width, 0);
+    for (int x = x0; x < x1; ++x) {
+      if (x < line.left || x >= line.right) {
+        continue;
+      }
+      float upper;
+      float lower;
+      EdgesAt(line, x + 0.5f, &upper, &lower);
+      const float thick = lower - upper;
+      const int top = std::max(0, static_cast<int>(upper + 0.15f * thick));
+      const int bottom =
+          std::min(grey.height, static_cast<int>(lower - 0.25f * thick) + 1);
+      band_top[n][x - x0] = top;
+      band_bottom[n][x - x0] = bottom;
+      for (int y = top; y < bottom; ++y) {
+        ++histogram[grey.At(x, y)];
+      }
+    }
+  }
+  int dark;
+  int median;
+  if (!TextLevels(histogram, &dark, &median)) {
+    return endless;
+  }
+  const int level = (dark + median) / 2;
+  float best = 0.0f;
+  int run_start = -1;
+  for (int i = 0; i <= width; ++i) {
+    bool ink = i == width;
+    for (int n = 0; n < 2 && !ink; ++n) {
+      int count = 0;
+      for (int y = band_top[n][i]; y < band_bottom[n][i]; ++y) {
+        count += grey.At(x0 + i, y) < level;
+      }
+      ink = count >= 2;
+    }
+    if (!ink && run_start < 0) {
+      run_start = i;
+    } else if (ink && run_start >= 0) {
+      if (x0 + i > zone0 && x0 + run_start < zone1) {
+        best = std::max(best, static_cast<float>(i - run_start));
+      }
+      run_start = -1;
+    }
+  }
+  return best;
+}
+
+// Puts b at the end of a. Returns false if that gives no line.
+bool AppendLine(const NeuralLine &b, NeuralLine *a) {
+  const float split = b.left < a->right ? (a->right + b.left) / 2 : a->right;
+  NeuralLine joined;
+  for (size_t i = 0; i < a->x.size(); ++i) {
+    if (i == 0 || a->x[i] <= split) {
+      joined.x.push_back(a->x[i]);
+      joined.upper.push_back(a->upper[i]);
+      joined.lower.push_back(a->lower[i]);
+    }
+  }
+  for (size_t i = 0; i < b.x.size(); ++i) {
+    if (b.x[i] > joined.x.back() && (b.x[i] > split || i + 1 == b.x.size())) {
+      joined.x.push_back(b.x[i]);
+      joined.upper.push_back(b.upper[i]);
+      joined.lower.push_back(b.lower[i]);
+    }
+  }
+  if (joined.x.size() < 2) {
+    return false;
+  }
+  joined.left = joined.x.front();
+  joined.right = joined.x.back();
+  joined.top = *std::min_element(joined.upper.begin(), joined.upper.end());
+  joined.bottom = *std::max_element(joined.lower.begin(), joined.lower.end());
+  *a = std::move(joined);
+  return true;
+}
+
+} // namespace
+
+int NeuralJoinLines(Pix *grey_pix, std::vector<NeuralLine> *lines) {
+  if (grey_pix == nullptr || pixGetDepth(grey_pix) != 8 || lines->size() < 2) {
+    return 0;
+  }
+  const GreyImage grey = {pixGetData(grey_pix), pixGetWpl(grey_pix),
+                          pixGetWidth(grey_pix), pixGetHeight(grey_pix)};
+  // The places where two lines of a row are apart for good.
+  struct Border {
+    float y;
+    float left_end;
+    float right_start;
+  };
+  std::vector<Border> borders;
+  int joined = 0;
+  for (bool first = true;; first = false) {
+    const size_t num_lines = lines->size();
+    std::vector<float> heights(num_lines);
+    std::vector<size_t> order(num_lines);
+    for (size_t i = 0; i < num_lines; ++i) {
+      heights[i] = LineHeight((*lines)[i]);
+      order[i] = i;
+    }
+    std::sort(order.begin(), order.end(), [lines](size_t i, size_t j) {
+      return (*lines)[i].left < (*lines)[j].left;
+    });
+    const float max_distance = first ? kColumnDistance : kJoinDistance;
+    std::vector<std::pair<size_t, size_t>> pairs;
+    for (size_t m = 0; m < num_lines; ++m) {
+      const size_t i = order[m];
+      const NeuralLine &a = (*lines)[i];
+      for (size_t n = m + 1; n < num_lines; ++n) {
+        const size_t j = order[n];
+        const NeuralLine &b = (*lines)[j];
+        if (b.left - a.right > max_distance * heights[i]) {
+          break;
+        }
+        if (!SideBySide(a, heights[i], b, heights[j], max_distance)) {
+          continue;
+        }
+        const float gap = GapBetween(grey, a, heights[i], b, heights[j]);
+        if (gap >= kJoinGap * std::min(heights[i], heights[j])) {
+          if (first) {
+            borders.push_back({(a.top + a.bottom) / 2, a.right, b.left});
+          }
+        } else if (b.left - a.right <= kJoinDistance * heights[i]) {
+          pairs.emplace_back(i, j);
+        }
+      }
+    }
+    std::vector<bool> gone(num_lines, false);
+    std::vector<bool> changed(num_lines, false);
+    bool any = false;
+    for (const auto &pair : pairs) {
+      NeuralLine &a = (*lines)[pair.first];
+      const NeuralLine &b = (*lines)[pair.second];
+      if (gone[pair.first] || gone[pair.second] || changed[pair.first] ||
+          changed[pair.second]) {
+        continue;
+      }
+      const float height = std::min(heights[pair.first], heights[pair.second]);
+      const float y = (a.top + a.bottom) / 2;
+      // A column of a table: a row near this one is apart at the same place.
+      const bool column = std::any_of(
+          borders.begin(), borders.end(), [&a, &b, height, y](const Border &c) {
+            const float dy = std::fabs(c.y - y);
+            return dy > 0.5f * height && dy <= kColumnRows * height &&
+                   (std::fabs(c.left_end - a.right) <= kColumnShift * height ||
+                    std::fabs(c.right_start - b.left) <= kColumnShift * height);
+          });
+      if (!column && AppendLine(b, &a)) {
+        gone[pair.second] = true;
+        changed[pair.first] = true;
+        any = true;
+        ++joined;
+      }
+    }
+    if (!any) {
+      break;
+    }
+    std::vector<NeuralLine> kept;
+    kept.reserve(num_lines);
+    for (size_t i = 0; i < num_lines; ++i) {
+      if (!gone[i]) {
+        kept.push_back(std::move((*lines)[i]));
+      }
+    }
+    lines->swap(kept);
+  }
+  return joined;
+}
+
 bool NeuralLineFinder::FindLines(Pix *pix, std::vector<NeuralLine> *lines,
                                  float min_mask_fraction,
                                  std::vector<NeuralImage> *images) const {
@@ -1119,6 +1469,7 @@ bool NeuralLineFinder::FindLines(Pix *pix, std::vector<NeuralLine> *lines,
     images->clear();
   }
   last_mask_fraction_ = 0.0f;
+  last_joined_ = 0;
   if (pix == nullptr || !net_.loaded()) {
     return false;
   }
@@ -1188,7 +1539,6 @@ bool NeuralLineFinder::FindLines(Pix *pix, std::vector<NeuralLine> *lines,
                     static_cast<int>(kImageGrowth * net_.line_height() / scale),
                     images);
   }
-  pixDestroy(&grey);
   for (const NeuralComponent &comp : components) {
     const int comp_width = comp.right - comp.left;
     const float thick = static_cast<float>(comp.area) / comp_width;
@@ -1227,6 +1577,8 @@ bool NeuralLineFinder::FindLines(Pix *pix, std::vector<NeuralLine> *lines,
     line.bottom = *std::max_element(line.lower.begin(), line.lower.end());
     lines->push_back(std::move(line));
   }
+  last_joined_ = NeuralJoinLines(grey, lines);
+  pixDestroy(&grey);
   const std::vector<int> order = NeuralOrderLines(lines);
   std::vector<NeuralLine> sorted;
   sorted.reserve(lines->size());
