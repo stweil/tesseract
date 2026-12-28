@@ -182,6 +182,13 @@ TESS_API std::vector<std::pair<float, float>> NeuralBaseline(
 TESS_API void NeuralFitImages(Pix *grey, int max_growth,
                               std::vector<NeuralImage> *images);
 
+// Joins lines which lie side by side and have no gap between their text. The
+// network cuts a line in two where something crosses it, mostly the stroke of
+// a pencil. Two lines stay apart if a vertical rule runs between them, or if
+// a row near them is apart at the same place, as the columns of a table are.
+// Returns the number of lines which were joined to their left neighbour.
+TESS_API int NeuralJoinLines(Pix *grey, std::vector<NeuralLine> *lines);
+
 class TESS_API NeuralLineFinder {
 public:
   // Loads the network. Returns false on failure.
@@ -210,6 +217,10 @@ public:
   float last_scale() const {
     return last_scale_;
   }
+  // Number of lines which the last call of FindLines joined to another one.
+  int last_joined() const {
+    return last_joined_;
+  }
 
 private:
   // Runs the network on the image scaled by scale and returns the components
@@ -220,6 +231,7 @@ private:
                   std::vector<NeuralComponent> *image_components) const;
   NeuralLineNet net_;
   mutable float last_scale_ = 0.0f;
+  mutable int last_joined_ = 0;
   mutable float last_mask_fraction_ = 0.0f;
 };
 

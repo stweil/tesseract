@@ -469,10 +469,10 @@ bool Tesseract::NeuralSegmentPage(PageSegMode pageseg_mode,
     const std::chrono::duration<double> seconds =
         std::chrono::steady_clock::now() - start_time;
     tprintf(
-        "Line detection network: %zu lines, %zu images, scale %.3f, %d quarter "
-        "turns, %.1f s\n",
-        lines.size(), images.size(), neural_line_finder_->last_scale(),
-        quarter_turns, seconds.count());
+        "Line detection network: %zu lines, %zu images, %d joined, scale "
+        "%.3f, %d quarter turns, %.1f s\n",
+        lines.size(), images.size(), neural_line_finder_->last_joined(),
+        neural_line_finder_->last_scale(), quarter_turns, seconds.count());
   }
   auto clip_x = [width, origin_x](float x) {
     return ClipToRange(IntCastRounded(x), 0, width) - origin_x;

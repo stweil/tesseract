@@ -274,6 +274,90 @@ TEST_F(NeuralLinesTest, ReadingOrder) {
   EXPECT_NE(lines[4].block, lines[0].block);
 }
 
+// Returns a white page of 600 x 200 pixels.
+static Pix *WhitePage() {
+  Pix *pix = pixCreate(600, 200, 8);
+  pixSetAll(pix);
+  return pix;
+}
+
+// Draws text as strokes of 2 pixels every 6 pixels from left to right in the
+// rows from top to bottom.
+static void DrawText(Pix *pix, int left, int right, int top, int bottom) {
+  for (int x = left; x + 2 <= right; x += 6) {
+    for (int y = top; y < bottom; ++y) {
+      pixSetPixel(pix, x, y, 0);
+      pixSetPixel(pix, x + 1, y, 0);
+    }
+  }
+}
+
+// A line which the network cut in two although its text has no gap.
+TEST_F(NeuralLinesTest, JoinLines) {
+  Pix *pix = WhitePage();
+  DrawText(pix, 55, 545, 55, 75);
+  std::vector<NeuralLine> lines;
+  lines.push_back(MakeLine(290, 50, 550, 80));
+  lines.push_back(MakeLine(50, 50, 300, 80));
+  EXPECT_EQ(NeuralJoinLines(pix, &lines), 1);
+  ASSERT_EQ(lines.size(), 1u);
+  EXPECT_FLOAT_EQ(lines[0].left, 50.0f);
+  EXPECT_FLOAT_EQ(lines[0].right, 550.0f);
+  EXPECT_FLOAT_EQ(lines[0].top, 50.0f);
+  EXPECT_FLOAT_EQ(lines[0].bottom, 80.0f);
+  EXPECT_TRUE(std::is_sorted(lines[0].x.begin(), lines[0].x.end()));
+  pixDestroy(&pix);
+}
+
+// Two lines with a white gap between their text stay two lines.
+TEST_F(NeuralLinesTest, JoinLinesNotOverGap) {
+  Pix *pix = WhitePage();
+  DrawText(pix, 55, 280, 55, 75);
+  DrawText(pix, 310, 545, 55, 75);
+  std::vector<NeuralLine> lines;
+  lines.push_back(MakeLine(50, 50, 300, 80));
+  lines.push_back(MakeLine(290, 50, 550, 80));
+  EXPECT_EQ(NeuralJoinLines(pix, &lines), 0);
+  EXPECT_EQ(lines.size(), 2u);
+  pixDestroy(&pix);
+}
+
+// Two cells of a table with a vertical rule between them stay two lines.
+TEST_F(NeuralLinesTest, JoinLinesNotOverRule) {
+  Pix *pix = WhitePage();
+  DrawText(pix, 55, 545, 55, 75);
+  for (int y = 10; y < 130; ++y) {
+    pixSetPixel(pix, 294, y, 96);
+    pixSetPixel(pix, 295, y, 96);
+  }
+  std::vector<NeuralLine> lines;
+  lines.push_back(MakeLine(50, 50, 300, 80));
+  lines.push_back(MakeLine(290, 50, 550, 80));
+  EXPECT_EQ(NeuralJoinLines(pix, &lines), 0);
+  EXPECT_EQ(lines.size(), 2u);
+  pixDestroy(&pix);
+}
+
+// A row is not joined where the row above it has a gap: a column of a table.
+TEST_F(NeuralLinesTest, JoinLinesNotInColumn) {
+  Pix *pix = WhitePage();
+  DrawText(pix, 55, 285, 55, 75);
+  DrawText(pix, 305, 545, 55, 75);
+  DrawText(pix, 55, 545, 95, 115);
+  std::vector<NeuralLine> lines;
+  lines.push_back(MakeLine(50, 50, 285, 80));
+  lines.push_back(MakeLine(305, 50, 550, 80));
+  lines.push_back(MakeLine(50, 90, 295, 120));
+  lines.push_back(MakeLine(290, 90, 550, 120));
+  EXPECT_EQ(NeuralJoinLines(pix, &lines), 0);
+  EXPECT_EQ(lines.size(), 4u);
+  // Without the row above, the two lines are joined.
+  lines.erase(lines.begin(), lines.begin() + 2);
+  EXPECT_EQ(NeuralJoinLines(pix, &lines), 1);
+  EXPECT_EQ(lines.size(), 1u);
+  pixDestroy(&pix);
+}
+
 TEST_F(NeuralLinesTest, ReadingOrderOfNothing) {
   std::vector<NeuralLine> lines;
   EXPECT_TRUE(NeuralOrderLines(&lines).empty());
