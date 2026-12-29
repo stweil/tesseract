@@ -264,6 +264,18 @@ TESS_API void NeuralFindComponents(const std::vector<uint8_t> &mask, int height,
                                    int width,
                                    std::vector<NeuralComponent> *components);
 
+// Returns the scale for the second pass over a page of the given width. The
+// first pass looked at the page scaled by first_scale and found components.
+// With the result the core of a line is core pixels thick. The thickness of
+// the cores is the median over the components, unless half of their length
+// belongs to components which are more than twice as thick: then the page has
+// many scraps, as the hatching of a picture gives them, and the long
+// components count. A first pass which found less than a line as long as the
+// page is wide tells little about the size of the text, so the result is not
+// larger than first_scale then.
+TESS_API float NeuralSecondScale(const std::vector<NeuralComponent> &components,
+                                 int width, float first_scale, float core);
+
 // Puts lines into blocks and into reading order: sets the block of each line
 // and returns the indices of the lines in reading order. A block is a column
 // of lines which follow each other closely, with the short pieces beside its

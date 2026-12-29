@@ -473,6 +473,55 @@ TEST_F(NeuralLinesTest, DropEdgeLines) {
   EXPECT_EQ(NeuralDropEdgeLines(1000, &lines), 0);
 }
 
+// Adds count components of the given length and thickness.
+static void AddComponents(int count, int length, int thickness,
+                          std::vector<NeuralComponent> *components) {
+  for (int i = 0; i < count; ++i) {
+    NeuralComponent comp;
+    comp.left = 100;
+    comp.right = comp.left + length;
+    comp.top = 20 * static_cast<int>(components->size());
+    comp.bottom = comp.top + thickness;
+    comp.area = length * thickness;
+    components->push_back(comp);
+  }
+}
+
+TEST_F(NeuralLinesTest, SecondScale) {
+  // Nothing found: the scale of the first pass, within the limits.
+  std::vector<NeuralComponent> components;
+  EXPECT_FLOAT_EQ(NeuralSecondScale(components, 2000, 0.5f, 6.4f), 0.5f);
+  EXPECT_FLOAT_EQ(NeuralSecondScale(components, 2000, 0.05f, 6.4f), 0.1f);
+  // Lines which are alike: their cores get the wanted thickness.
+  AddComponents(30, 400, 4, &components);
+  EXPECT_FLOAT_EQ(NeuralSecondScale(components, 2000, 0.5f, 6.4f), 0.8f);
+  // Small text is enlarged up to the limit.
+  components.clear();
+  AddComponents(30, 400, 2, &components);
+  EXPECT_FLOAT_EQ(NeuralSecondScale(components, 2000, 0.5f, 6.4f), 1.5f);
+  // A few short lines among long ones do not change the result.
+  components.clear();
+  AddComponents(30, 400, 4, &components);
+  AddComponents(10, 40, 2, &components);
+  EXPECT_FLOAT_EQ(NeuralSecondScale(components, 2000, 0.5f, 6.4f), 0.8f);
+}
+
+TEST_F(NeuralLinesTest, SecondScaleOfPictures) {
+  // The many scraps of a picture do not outvote the few lines of a title.
+  std::vector<NeuralComponent> components;
+  AddComponents(100, 10, 2, &components);
+  AddComponents(5, 400, 16, &components);
+  EXPECT_FLOAT_EQ(NeuralSecondScale(components, 2000, 0.5f, 6.4f), 0.2f);
+  // Scraps alone do not enlarge the page.
+  components.clear();
+  AddComponents(15, 20, 2, &components);
+  EXPECT_FLOAT_EQ(NeuralSecondScale(components, 2000, 0.5f, 6.4f), 0.5f);
+  // They may still make it smaller.
+  components.clear();
+  AddComponents(15, 20, 16, &components);
+  EXPECT_FLOAT_EQ(NeuralSecondScale(components, 2000, 0.5f, 6.4f), 0.2f);
+}
+
 // A column which reaches the edge of a closely cut image stays, and so do
 // the lines of a page with few long lines.
 TEST_F(NeuralLinesTest, DropEdgeLinesKeepsColumns) {
