@@ -451,6 +451,28 @@ static bool ReadWords(TFile *fp, void *data, size_t count) {
   return true;
 }
 
+// Reads the weights of a convolution which the file has as 8 bit integers:
+// a factor for each output, then the integers. A weight is its integer times
+// the factor of its output.
+static bool ReadByteWeights(TFile *fp, NeuralConv *conv) {
+  std::vector<float> factors(conv->out_channels);
+  std::vector<int8_t> bytes(conv->weights.size());
+  if (!ReadWords(fp, factors.data(), factors.size()) ||
+      fp->FRead(bytes.data(), 1, bytes.size()) != bytes.size()) {
+    return false;
+  }
+  const size_t num_in = bytes.size() / factors.size();
+  for (size_t oc = 0; oc < factors.size(); ++oc) {
+    if (!std::isfinite(factors[oc])) {
+      return false;
+    }
+    for (size_t j = oc * num_in; j < (oc + 1) * num_in; ++j) {
+      conv->weights[j] = bytes[j] * factors[oc];
+    }
+  }
+  return true;
+}
+
 bool NeuralLineNet::Load(const std::string &filename) {
   layers_.clear();
   TFile fp;
@@ -465,10 +487,11 @@ bool NeuralLineNet::Load(const std::string &filename) {
   float line_height = 0.0f;
   std::vector<NeuralConv> layers;
   // Version 2 has the scales for 8 bit integers after the convolutions.
+  // Version 3 may have them too, and its weights are 8 bit integers.
   std::vector<float> full_scales;
   bool ok =
       fp.FRead(magic, 1, 8) == 8 && memcmp(magic, "TessNLin", 8) == 0 &&
-      ReadWords(&fp, &version, 1) && (version == 1 || version == 2) &&
+      ReadWords(&fp, &version, 1) && version >= 1 && version <= 3 &&
       ReadWords(&fp, &line_height, 1) && ReadWords(&fp, &num_layers, 1) &&
       (num_layers == kNumLayers || num_layers == kNumLayers + kNumImageLayers);
   for (uint32_t i = 0; ok && i < num_layers; ++i) {
@@ -489,14 +512,17 @@ bool NeuralLineNet::Load(const std::string &filename) {
     conv.weights.resize(static_cast<size_t>(head[0]) * head[1] * head[2] *
                         head[2]);
     conv.bias.resize(head[0]);
-    ok = ReadWords(&fp, conv.weights.data(), conv.weights.size()) &&
+    ok = (version == 3
+              ? ReadByteWeights(&fp, &conv)
+              : ReadWords(&fp, conv.weights.data(), conv.weights.size())) &&
          ReadWords(&fp, conv.bias.data(), conv.bias.size());
     layers.push_back(std::move(conv));
   }
-  if (ok && version == 2) {
+  if (ok && version >= 2) {
     uint32_t count = 0;
-    ok = ReadWords(&fp, &count, 1) && count == num_layers;
-    if (ok) {
+    ok = ReadWords(&fp, &count, 1) &&
+         (count == num_layers || (count == 0 && version == 3));
+    if (ok && count > 0) {
       full_scales.resize(count);
       ok = ReadWords(&fp, full_scales.data(), count);
     }

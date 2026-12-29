@@ -15,6 +15,7 @@
 #include <allheaders.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <locale>
@@ -55,10 +56,13 @@ static std::vector<NeuralConv> ConstantLayers(float output) {
   return layers;
 }
 
-// Writes the layers in the format of the model file.
+// Writes the layers in the format of the model file. Version 3 has the
+// weights as 8 bit integers, and full_scales if that is not empty.
 static void WriteModel(const std::string &filename,
                        const std::vector<NeuralConv> &layers,
-                       size_t max_bytes = static_cast<size_t>(-1)) {
+                       size_t max_bytes = static_cast<size_t>(-1),
+                       int version = 1,
+                       const std::vector<float> &full_scales = {}) {
   std::string data = "TessNLin";
   auto add32 = [&data](uint32_t v) {
     for (int i = 0; i < 4; ++i) {
@@ -70,7 +74,7 @@ static void WriteModel(const std::string &filename,
     memcpy(&v, &f, 4);
     add32(v);
   };
-  add32(1);
+  add32(version);
   add_float(16.0f);
   add32(layers.size());
   for (const NeuralConv &conv : layers) {
@@ -79,11 +83,37 @@ static void WriteModel(const std::string &filename,
     add32(conv.kernel);
     add32(conv.stride);
     add32(conv.relu);
-    for (float w : conv.weights) {
-      add_float(w);
+    if (version == 3) {
+      // For each output the largest weight becomes 127.
+      const size_t num_in = conv.weights.size() / conv.out_channels;
+      std::vector<float> factors(conv.out_channels, 1.0f);
+      for (int oc = 0; oc < conv.out_channels; ++oc) {
+        float max_abs = 0.0f;
+        for (size_t j = 0; j < num_in; ++j) {
+          max_abs = std::max(max_abs, std::fabs(conv.weights[oc * num_in + j]));
+        }
+        if (max_abs > 0.0f) {
+          factors[oc] = max_abs / 127;
+        }
+        add_float(factors[oc]);
+      }
+      for (size_t j = 0; j < conv.weights.size(); ++j) {
+        data += static_cast<char>(
+            std::lround(conv.weights[j] / factors[j / num_in]));
+      }
+    } else {
+      for (float w : conv.weights) {
+        add_float(w);
+      }
     }
     for (float b : conv.bias) {
       add_float(b);
+    }
+  }
+  if (version == 3) {
+    add32(full_scales.size());
+    for (float scale : full_scales) {
+      add_float(scale);
     }
   }
   FILE *fp = fopen(filename.c_str(), "wb");
@@ -732,6 +762,51 @@ TEST_F(NeuralLinesTest, LoadsModelFile) {
   fclose(fp);
   EXPECT_FALSE(net.Load(other));
   EXPECT_FALSE(net.Load(TmpName("missing.bin")));
+}
+
+// A model file may have the weights as 8 bit integers with a factor for each
+// output of a convolution, with or without the scales for 8 bit integers.
+TEST_F(NeuralLinesTest, LoadsByteWeights) {
+  // The last convolution gets 1 from each input and adds two weights to a
+  // bias of -0.2. In the file the weights are 127 and -100 both times.
+  for (float factor : {1.0f, 0.5f}) {
+    std::vector<NeuralConv> layers = ConstantLayers(-0.2f);
+    std::fill(layers[16].bias.begin(), layers[16].bias.end(), 1.0f);
+    layers[17].weights[0] = 1.27f * factor;
+    layers[17].weights[1] = -1.0f * factor;
+    // 0.07 with the factor 1 and -0.065 with the factor 0.5.
+    const int expected = factor == 1.0f ? 32 * 48 : 0;
+    const std::vector<float> image(32 * 48, 0.5f);
+    std::vector<uint8_t> mask;
+    const size_t all = static_cast<size_t>(-1);
+    const std::string plain = TmpName("bytes.bin");
+    WriteModel(plain, layers, all, 3);
+    NeuralLineNet net;
+    ASSERT_TRUE(net.Load(plain));
+    net.set_use_int(true);
+    EXPECT_FALSE(net.use_int());
+    net.Forward(image.data(), 32, 48, 0.5f, &mask);
+    EXPECT_EQ(std::count(mask.begin(), mask.end(), 1), expected);
+    const std::string scaled = TmpName("bytes-scales.bin");
+    WriteModel(scaled, layers, all, 3, std::vector<float>(18, 1.0f));
+    ASSERT_TRUE(net.Load(scaled));
+    net.Forward(image.data(), 32, 48, 0.5f, &mask);
+    EXPECT_EQ(std::count(mask.begin(), mask.end(), 1), expected);
+    net.set_use_int(true);
+    EXPECT_TRUE(net.use_int());
+    net.Forward(image.data(), 32, 48, 0.5f, &mask);
+    EXPECT_EQ(std::count(mask.begin(), mask.end(), 1), expected);
+  }
+  // A file which ends in the weights, and one with too few scales.
+  const std::string cut = TmpName("bytes-cut.bin");
+  WriteModel(cut, ConstantLayers(1.0f), 500, 3);
+  NeuralLineNet net;
+  EXPECT_FALSE(net.Load(cut));
+  EXPECT_FALSE(net.loaded());
+  const std::string few = TmpName("bytes-few.bin");
+  WriteModel(few, ConstantLayers(1.0f), static_cast<size_t>(-1), 3,
+             std::vector<float>(5, 1.0f));
+  EXPECT_FALSE(net.Load(few));
 }
 
 // The network runs on images of any size and depth. A network which says

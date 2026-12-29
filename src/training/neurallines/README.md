@@ -94,6 +94,13 @@ time.
        ./calibrate.py neural_lines_images.pt neural_lines.bin \
            neural_lines_int.bin data
 
+7. Optional: store the weights as 8 bit integers, which makes the file four
+   times smaller. Tesseract then computes with the rounded weights, with
+   and without `textord_neural_lines_int`, and finds nearly the same lines.
+   The input is the file of step 5 or of step 6:
+
+       ./quantize.py neural_lines_int.bin neural_lines_small.bin
+
 Training on a GPU does not give the same weights bit for bit each time.
 `export.py` gives the same file for the same weights.
 
