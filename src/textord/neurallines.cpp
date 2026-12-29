@@ -106,6 +106,26 @@ const float kColumnShift = 0.6f;
 // it is darker than the paper by at least this part of the contrast.
 const float kRuleFill = 0.85f;
 const float kRuleContrast = 0.25f;
+// A line which is at least this part of the image wide and does not touch
+// the left or right edge of the image is a line of the page itself. With
+// fewer than kMinBodyLines of them no line is dropped at the edges.
+const float kBodyLineWidth = 0.12f;
+const size_t kMinBodyLines = 10;
+// A line touches the left or right edge of the image if it ends at most this
+// part of the image width, or kEdgePixels pixels, from it.
+const float kEdgeTouch = 0.002f;
+const float kEdgePixels = 4.0f;
+// A line lies beside the page if it reaches at most this many line heights
+// into it.
+const float kBodySlack = 0.5f;
+// A strip of the neighbouring page has at least this many lines which touch
+// the edge of the image and are at least kStripLineWidth times as wide as
+// high.
+const int kMinStripLines = 3;
+const float kStripLineWidth = 1.5f;
+// Nothing is dropped on a side where the page itself starts further than
+// this part of the image width from the edge.
+const float kMaxStripWidth = 0.2f;
 // Text and paper differ by at least this many grey levels.
 const int kMinContrast = 40;
 // The network works on bands of this many rows of the scaled page, with a
@@ -1782,6 +1802,74 @@ int NeuralJoinLines(Pix *grey_pix, std::vector<NeuralLine> *lines) {
   return joined;
 }
 
+int NeuralDropEdgeLines(int width, std::vector<NeuralLine> *lines) {
+  const size_t num_lines = lines->size();
+  if (num_lines < kMinBodyLines) {
+    return 0;
+  }
+  const float touch = std::max(kEdgePixels, kEdgeTouch * width);
+  auto touches = [touch, width](const NeuralLine &line, int side) {
+    return side == 0 ? line.left <= touch : line.right >= width - 1 - touch;
+  };
+  // The page itself goes from the left ends to the right ends of its long
+  // lines.
+  std::vector<float> heights, lefts, rights;
+  for (const NeuralLine &line : *lines) {
+    heights.push_back(line.bottom - line.top);
+    if (line.right - line.left >= kBodyLineWidth * width && !touches(line, 0) &&
+        !touches(line, 1)) {
+      lefts.push_back(line.left);
+      rights.push_back(line.right);
+    }
+  }
+  if (lefts.size() < kMinBodyLines) {
+    return 0;
+  }
+  std::sort(lefts.begin(), lefts.end());
+  std::sort(rights.begin(), rights.end());
+  // One line in a hundred may reach further than the page.
+  const size_t skip = std::max<size_t>(1, lefts.size() / 100);
+  const float body_left = lefts[skip];
+  const float body_right = rights[rights.size() - 1 - skip];
+  const float slack = kBodySlack * Median(heights);
+  std::vector<bool> drop(num_lines, false);
+  for (int side = 0; side < 2; ++side) {
+    auto beside = [side, body_left, body_right, slack](const NeuralLine &line) {
+      return side == 0 ? line.right <= body_left + slack
+                       : line.left >= body_right - slack;
+    };
+    int strip_lines = 0;
+    for (const NeuralLine &line : *lines) {
+      if (beside(line) && touches(line, side) &&
+          line.right - line.left >=
+              kStripLineWidth * (line.bottom - line.top)) {
+        ++strip_lines;
+      }
+    }
+    // A wide part beside the long lines is a column of the page itself.
+    if ((side == 0 ? body_left : width - body_right) > kMaxStripWidth * width) {
+      continue;
+    }
+    const bool strip = strip_lines >= kMinStripLines;
+    for (size_t i = 0; i < num_lines; ++i) {
+      const NeuralLine &line = (*lines)[i];
+      if (beside(line) && (strip || touches(line, side))) {
+        drop[i] = true;
+      }
+    }
+  }
+  std::vector<NeuralLine> kept;
+  kept.reserve(num_lines);
+  for (size_t i = 0; i < num_lines; ++i) {
+    if (!drop[i]) {
+      kept.push_back(std::move((*lines)[i]));
+    }
+  }
+  const int dropped = static_cast<int>(num_lines - kept.size());
+  lines->swap(kept);
+  return dropped;
+}
+
 bool NeuralLineFinder::FindLines(Pix *pix, std::vector<NeuralLine> *lines,
                                  float min_mask_fraction,
                                  std::vector<NeuralImage> *images) const {
@@ -1791,6 +1879,7 @@ bool NeuralLineFinder::FindLines(Pix *pix, std::vector<NeuralLine> *lines,
   }
   last_mask_fraction_ = 0.0f;
   last_joined_ = 0;
+  last_dropped_ = 0;
   if (pix == nullptr || !net_.loaded()) {
     return false;
   }
@@ -1900,6 +1989,9 @@ bool NeuralLineFinder::FindLines(Pix *pix, std::vector<NeuralLine> *lines,
   }
   last_joined_ = NeuralJoinLines(grey, lines);
   pixDestroy(&grey);
+  if (drop_edge_lines_) {
+    last_dropped_ = NeuralDropEdgeLines(width, lines);
+  }
   const std::vector<int> order = NeuralOrderLines(lines);
   std::vector<NeuralLine> sorted;
   sorted.reserve(lines->size());
