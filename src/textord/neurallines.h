@@ -307,6 +307,20 @@ TESS_API void NeuralFitImages(Pix *grey, int max_growth,
 // Returns the number of lines which were joined to their left neighbour.
 TESS_API int NeuralJoinLines(Pix *grey, std::vector<NeuralLine> *lines);
 
+// Removes the lines which are scraps of a picture and not text: the network
+// finds short lines in the hatching of a woodcut and in a halftone. A line is
+// removed if more than half of it lies inside an image, and if it is shorter
+// than three times line_height, the height of a text line of the page, and
+// than a tenth of the width of the image. So a title inside a border, the
+// text of a banner and a short line of a small advertisement stay. Such a
+// short line also stays if a wider line which is not removed and about as
+// high lies directly above or below it and shares half of its width: it is
+// the last word of a text then. Returns the number of lines which were
+// removed.
+TESS_API int NeuralDropPictureLines(const std::vector<NeuralImage> &images,
+                                    float line_height,
+                                    std::vector<NeuralLine> *lines);
+
 // Removes the lines which lie beside the page itself, at the left or right
 // edge of an image of the given width: the lines of a strip of the
 // neighbouring page, which the scan of a bound volume shows beyond the fold,
@@ -335,7 +349,8 @@ public:
   // of the image, which is so for a page that lies on its side, no lines are
   // returned. images may be nullptr. Otherwise it gets the images of the
   // page, if the network has a branch for them, with boxes which
-  // NeuralFitImages has fitted.
+  // NeuralFitImages has fitted, and the lines which NeuralDropPictureLines
+  // removes are left out.
   bool FindLines(Pix *pix, std::vector<NeuralLine> *lines,
                  float min_mask_fraction = 0.0f,
                  std::vector<NeuralImage> *images = nullptr) const;

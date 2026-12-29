@@ -522,6 +522,52 @@ TEST_F(NeuralLinesTest, SecondScaleOfPictures) {
   EXPECT_FLOAT_EQ(NeuralSecondScale(components, 2000, 0.5f, 6.4f), 0.2f);
 }
 
+TEST_F(NeuralLinesTest, DropPictureLines) {
+  // A picture of 1000 pixels width on a page with lines of 40 pixels height.
+  std::vector<NeuralImage> images(1);
+  images[0].left = 100;
+  images[0].top = 100;
+  images[0].right = 1100;
+  images[0].bottom = 900;
+  std::vector<NeuralLine> lines;
+  lines.push_back(MakeLine(200, 200, 800, 240));   // 0: text of a banner
+  lines.push_back(MakeLine(300, 400, 360, 420));   // scrap
+  lines.push_back(MakeLine(500, 500, 590, 540));   // scrap
+  lines.push_back(MakeLine(600, 600, 720, 640));   // 1: three line heights
+  lines.push_back(MakeLine(1200, 300, 1260, 340)); // 2: beside the picture
+  lines.push_back(MakeLine(1050, 700, 1130, 740)); // scrap, partly outside
+  lines.push_back(MakeLine(1080, 800, 1160, 840)); // 3: mostly outside
+  lines.push_back(MakeLine(420, 245, 500, 283));   // 4: last word of the text
+  lines.push_back(MakeLine(640, 245, 720, 260));   // thin scrap below the text
+  lines.push_back(MakeLine(240, 320, 320, 360));   // scrap far below the text
+  lines.push_back(MakeLine(760, 245, 840, 285));   // 5: half below the text
+  lines.push_back(MakeLine(770, 150, 850, 190));   // less than half above it
+  EXPECT_EQ(NeuralDropPictureLines(images, 40.0f, &lines), 6);
+  ASSERT_EQ(lines.size(), 6u);
+  EXPECT_FLOAT_EQ(lines[0].left, 200.0f);
+  EXPECT_FLOAT_EQ(lines[1].left, 600.0f);
+  EXPECT_FLOAT_EQ(lines[2].left, 1200.0f);
+  EXPECT_FLOAT_EQ(lines[3].left, 1080.0f);
+  EXPECT_FLOAT_EQ(lines[4].left, 420.0f);
+  EXPECT_FLOAT_EQ(lines[5].left, 760.0f);
+  // A short line in a small image stays: it is a tenth of its width or more.
+  images[0].right = 500;
+  lines.clear();
+  lines.push_back(MakeLine(300, 400, 360, 420));
+  lines.push_back(MakeLine(200, 500, 239, 520));
+  // And so does a shorter one below it, but not one below that.
+  lines.push_back(MakeLine(310, 423, 345, 441));
+  lines.push_back(MakeLine(315, 444, 340, 462));
+  EXPECT_EQ(NeuralDropPictureLines(images, 40.0f, &lines), 2);
+  ASSERT_EQ(lines.size(), 2u);
+  EXPECT_FLOAT_EQ(lines[0].left, 300.0f);
+  EXPECT_FLOAT_EQ(lines[1].left, 310.0f);
+  // Without images nothing is removed.
+  images.clear();
+  EXPECT_EQ(NeuralDropPictureLines(images, 40.0f, &lines), 0);
+  EXPECT_EQ(lines.size(), 2u);
+}
+
 // A column which reaches the edge of a closely cut image stays, and so do
 // the lines of a page with few long lines.
 TEST_F(NeuralLinesTest, DropEdgeLinesKeepsColumns) {

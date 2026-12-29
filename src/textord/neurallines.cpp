@@ -150,6 +150,20 @@ const float kStripLineWidth = 1.5f;
 // Nothing is dropped on a side where the page itself starts further than
 // this part of the image width from the edge.
 const float kMaxStripWidth = 0.2f;
+// A line inside an image is a scrap of the picture and not text if it is
+// shorter than this many heights of a text line and than this part of the
+// width of the image.
+const float kMinPictureLine = 3.0f;
+const float kMinPictureLinePart = 0.1f;
+// Such a short line is still text if a wider line which is no such scrap lies
+// directly above or below it, as the last word of a text in a framed
+// advertisement does. The gap between both is less than this part of the
+// height of the wider line then,
+const float kPictureTextGap = 0.75f;
+// their boxes overlap by less than this part of that height,
+const float kPictureTextOverlap = 0.3f;
+// and the lower one of both is at least this part of the higher one.
+const float kPictureTextHeight = 0.6f;
 // Text and paper differ by at least this many grey levels.
 const int kMinContrast = 40;
 // The network works on bands of this many rows of the scaled page, with a
@@ -2002,6 +2016,69 @@ int NeuralJoinLines(Pix *grey_pix, std::vector<NeuralLine> *lines) {
   return joined;
 }
 
+int NeuralDropPictureLines(const std::vector<NeuralImage> &images,
+                           float line_height, std::vector<NeuralLine> *lines) {
+  const size_t num_lines = lines->size();
+  // The short lines inside an image.
+  std::vector<bool> scrap(num_lines, false);
+  for (size_t i = 0; i < num_lines; ++i) {
+    const NeuralLine &line = (*lines)[i];
+    const float line_width = line.right - line.left;
+    if (line_width >= kMinPictureLine * line_height) {
+      continue;
+    }
+    const float half_area = 0.5f * line_width * (line.bottom - line.top);
+    for (const NeuralImage &image : images) {
+      const float common_width =
+          std::min(line.right, image.right) - std::max(line.left, image.left);
+      const float common_height =
+          std::min(line.bottom, image.bottom) - std::max(line.top, image.top);
+      if (common_width > 0.0f && common_height > 0.0f &&
+          common_width * common_height > half_area &&
+          line_width < kMinPictureLinePart * (image.right - image.left)) {
+        scrap[i] = true;
+        break;
+      }
+    }
+  }
+  // Those which end a text stay.
+  std::vector<NeuralLine> kept;
+  kept.reserve(num_lines);
+  for (size_t i = 0; i < num_lines; ++i) {
+    NeuralLine &line = (*lines)[i];
+    bool drop = scrap[i];
+    if (drop) {
+      const float line_width = line.right - line.left;
+      const float height = line.bottom - line.top;
+      for (size_t j = 0; j < num_lines; ++j) {
+        const NeuralLine &other = (*lines)[j];
+        if (scrap[j] || other.right - other.left <= line_width) {
+          continue;
+        }
+        const float other_height = other.bottom - other.top;
+        const float common_width =
+            std::min(line.right, other.right) - std::max(line.left, other.left);
+        const float gap =
+            std::max(other.top - line.bottom, line.top - other.bottom);
+        if (common_width >= 0.5f * line_width &&
+            gap < kPictureTextGap * other_height &&
+            gap > -kPictureTextOverlap * other_height &&
+            std::min(height, other_height) >=
+                kPictureTextHeight * std::max(height, other_height)) {
+          drop = false;
+          break;
+        }
+      }
+    }
+    if (!drop) {
+      // The move leaves the box of the line, which is still read, as it is.
+      kept.push_back(std::move(line));
+    }
+  }
+  lines->swap(kept);
+  return static_cast<int>(num_lines - lines->size());
+}
+
 int NeuralDropEdgeLines(int width, std::vector<NeuralLine> *lines) {
   const size_t num_lines = lines->size();
   if (num_lines < kMinBodyLines) {
@@ -2183,6 +2260,9 @@ bool NeuralLineFinder::FindLines(Pix *pix, std::vector<NeuralLine> *lines,
     lines->push_back(std::move(line));
   }
   last_joined_ = NeuralJoinLines(grey, lines);
+  if (images != nullptr) {
+    NeuralDropPictureLines(*images, net_.line_height() / scale, lines);
+  }
   if (drop_edge_lines_) {
     last_dropped_ = NeuralDropEdgeLines(width, lines);
   }
