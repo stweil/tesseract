@@ -1330,13 +1330,59 @@ std::vector<int> NeuralOrderLines(std::vector<NeuralLine> *lines_ptr,
       }
     }
   }
+  // b follows a: it lies closely below a in the same column.
+  auto follows = [&](int a, int b) {
+    return same_column(a, b) && cy[b] > cy[a] &&
+           lines[b].top - lines[a].bottom < 0.8f * line_height &&
+           !same_row(a, b);
+  };
+  // A row which a line spans is the start or the end of columns only if one
+  // of its lines goes on in its column on the other side, with a line which
+  // does not span the row itself. Otherwise it is a single row between wide
+  // lines, a label and its number in a table for example, and no block ends
+  // there. The lines of such a row lie side by side: on a slanted page the
+  // boxes of lines which follow each other share a row as well, and these
+  // stay as they are. The first line of the row goes on with the block, the
+  // others are its pieces.
+  std::vector<uint8_t> goes_up(n, 0), goes_down(n, 0);
+  for (size_t a = 0; a < n; ++a) {
+    for (size_t b = 0; b < n; ++b) {
+      if (follows(a, b)) {
+        goes_down[a] |= !spans(b, a);
+        goes_up[b] |= !spans(a, b);
+      }
+    }
+  }
+  std::vector<std::pair<int, int>> single_rows;
+  for (size_t a = 0; a < n; ++a) {
+    for (size_t b = 0; b < n; ++b) {
+      if (!spans(a, b) || same_row(a, b)) {
+        continue;
+      }
+      const std::vector<uint8_t> &goes_on = cy[b] > cy[a] ? goes_down : goes_up;
+      bool columns = goes_on[b];
+      bool first = true;
+      for (int mate : row_mates[b]) {
+        if (spans(a, mate)) {
+          columns = columns || goes_on[mate] || same_column(b, mate) ||
+                    same_row(a, mate);
+          first = first && lines[b].left <= lines[mate].left;
+        }
+      }
+      if (!columns && first) {
+        single_rows.emplace_back(a, b);
+      }
+    }
+  }
+  for (const auto &row : single_rows) {
+    spans(row.first, row.second) = false;
+  }
   // The cost of b as the line after a, if it can be: b is the next line below
   // a in the same column.
   const float kInf = std::numeric_limits<float>::infinity();
   auto cost = [&](int a, int b) {
     const float gap = lines[b].top - lines[a].bottom;
-    if (!same_column(a, b) || !(cy[b] > cy[a]) || !(gap < 0.8f * line_height) ||
-        same_row(a, b) || spans(a, b) || spans(b, a)) {
+    if (!follows(a, b) || spans(a, b) || spans(b, a)) {
       return kInf;
     }
     return std::max(gap, -line_height) * 4 +

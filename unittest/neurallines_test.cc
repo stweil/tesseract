@@ -339,6 +339,59 @@ TEST_F(NeuralLinesTest, BlockWithPieceOfRow) {
   EXPECT_EQ(lines[3].block, 0);
 }
 
+// A label and its number between two wide lines are one row of a table: they
+// do not end the block, although each of them is wide enough for a column.
+TEST_F(NeuralLinesTest, BlockWithRowOfTwoPieces) {
+  std::vector<NeuralLine> lines;
+  lines.push_back(MakeLine(100, 100, 500, 130)); // 0: line 1
+  lines.push_back(MakeLine(380, 136, 500, 170)); // 1: number of row 2
+  lines.push_back(MakeLine(100, 140, 230, 170)); // 2: label of row 2
+  lines.push_back(MakeLine(100, 180, 500, 210)); // 3: line 3
+  const std::vector<int> order = NeuralOrderLines(&lines);
+  EXPECT_EQ(order, std::vector<int>({0, 2, 1, 3}));
+  for (const auto &line : lines) {
+    EXPECT_EQ(line.block, 0);
+  }
+  // The last row of a table is such a row as well.
+  lines.pop_back();
+  NeuralOrderLines(&lines);
+  for (const auto &line : lines) {
+    EXPECT_EQ(line.block, 0);
+  }
+}
+
+// Two rows of such pieces are two columns: blocks of their own between the
+// wide lines.
+TEST_F(NeuralLinesTest, BlocksOfTwoShortColumns) {
+  std::vector<NeuralLine> lines;
+  lines.push_back(MakeLine(100, 100, 500, 130)); // 0: line 1
+  lines.push_back(MakeLine(100, 140, 230, 170)); // 1: left column, line 1
+  lines.push_back(MakeLine(380, 140, 500, 170)); // 2: right column, line 1
+  lines.push_back(MakeLine(100, 180, 230, 210)); // 3: left column, line 2
+  lines.push_back(MakeLine(380, 180, 500, 210)); // 4: right column, line 2
+  lines.push_back(MakeLine(100, 220, 500, 250)); // 5: line 4
+  const std::vector<int> order = NeuralOrderLines(&lines);
+  EXPECT_EQ(order, std::vector<int>({0, 1, 3, 2, 4, 5}));
+  EXPECT_EQ(lines[1].block, lines[3].block);
+  EXPECT_EQ(lines[2].block, lines[4].block);
+  EXPECT_NE(lines[0].block, lines[1].block);
+  EXPECT_NE(lines[1].block, lines[2].block);
+  EXPECT_NE(lines[5].block, lines[1].block);
+  EXPECT_NE(lines[5].block, lines[2].block);
+  EXPECT_NE(lines[5].block, lines[0].block);
+}
+
+// On a slanted page the boxes of lines which follow each other overlap. They
+// are no rows of pieces, and they stay in their order.
+TEST_F(NeuralLinesTest, ReadingOrderOfSlantedLines) {
+  std::vector<NeuralLine> lines;
+  for (int i = 0; i < 6; ++i) {
+    lines.push_back(MakeLine(100, 100 + 20 * i, 500, 150 + 20 * i));
+  }
+  const std::vector<int> order = NeuralOrderLines(&lines);
+  EXPECT_EQ(order, std::vector<int>({0, 1, 2, 3, 4, 5}));
+}
+
 // A piece beside a block, outside its width, stays a block of its own.
 TEST_F(NeuralLinesTest, BlockWithoutLineBeside) {
   std::vector<NeuralLine> lines;
