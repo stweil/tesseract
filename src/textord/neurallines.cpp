@@ -67,6 +67,18 @@ const int kSizeUnit = 16;
 // The first pass looks at the page with its longer side scaled to half of
 // this many pixels at most.
 const float kFirstPassSize = 4000.0f;
+// The second pass looks at the page with a scale in this range.
+const float kMinScale = 0.1f;
+const float kMaxScale = 1.5f;
+// The hatching of a picture gives many short and thin components in the
+// first pass. A page has such scraps if half of the length of all components
+// belongs to components which are more than this many times as thick as the
+// median of all.
+const float kScrapThickness = 2.0f;
+// The second pass enlarges the page more than the first one did only if the
+// components of the first pass are together at least this many widths of the
+// page long.
+const float kMinFirstPassLength = 1.0f;
 // The core of a line in the training data is this thick, in line heights.
 const float kCoreThickness = 0.4f;
 // The core was shrunk by these parts of its thickness at top and bottom, and
@@ -1436,6 +1448,46 @@ std::vector<int> NeuralOrderLines(std::vector<NeuralLine> *lines_ptr,
   return result;
 }
 
+float NeuralSecondScale(const std::vector<NeuralComponent> &components,
+                        int width, float first_scale, float core) {
+  float scale = first_scale;
+  if (!components.empty()) {
+    // Thickness and length of each component.
+    std::vector<std::pair<float, int>> cores;
+    std::vector<float> thickness;
+    cores.reserve(components.size());
+    thickness.reserve(components.size());
+    double length = 0.0;
+    for (const NeuralComponent &comp : components) {
+      const int comp_length = std::max(comp.right - comp.left, 1);
+      cores.emplace_back(static_cast<float>(comp.area) / comp_length,
+                         comp_length);
+      thickness.push_back(cores.back().first);
+      length += comp_length;
+    }
+    // The thickness which half of the length of all components stays below.
+    std::sort(cores.begin(), cores.end());
+    float long_thickness = cores.back().first;
+    double sum = 0.0;
+    for (const auto &entry : cores) {
+      sum += entry.second;
+      if (2 * sum >= length) {
+        long_thickness = entry.first;
+        break;
+      }
+    }
+    float found = Median(thickness);
+    if (long_thickness > kScrapThickness * found) {
+      found = long_thickness;
+    }
+    scale = first_scale * core / std::max(found, 1.0f);
+    if (length < kMinFirstPassLength * first_scale * width) {
+      scale = std::min(scale, first_scale);
+    }
+  }
+  return std::min(std::max(scale, kMinScale), kMaxScale);
+}
+
 bool NeuralLineFinder::Components(
     Pix *grey, float scale, std::vector<NeuralComponent> *components,
     std::vector<NeuralComponent> *image_components) const {
@@ -2051,11 +2103,8 @@ bool NeuralLineFinder::FindLines(Pix *pix, std::vector<NeuralLine> *lines,
       std::min(1.0f, kFirstPassSize / std::max(width, height)) * 0.5f;
   std::vector<NeuralComponent> components;
   bool ok = Components(grey, scale1, &components, nullptr);
-  std::vector<float> thickness;
   double mask_area = 0.0;
   for (const NeuralComponent &comp : components) {
-    thickness.push_back(static_cast<float>(comp.area) /
-                        (comp.right - comp.left));
     mask_area += comp.area;
   }
   last_mask_fraction_ = static_cast<float>(
@@ -2064,9 +2113,7 @@ bool NeuralLineFinder::FindLines(Pix *pix, std::vector<NeuralLine> *lines,
     pixDestroy(&grey);
     return true;
   }
-  const float found = thickness.empty() ? core : Median(thickness);
-  const float scale =
-      std::min(std::max(scale1 * core / std::max(found, 1.0f), 0.1f), 1.5f);
+  const float scale = NeuralSecondScale(components, width, scale1, core);
   last_scale_ = scale;
   std::vector<NeuralComponent> image_components;
   ok = ok && Components(grey, scale, &components,
