@@ -307,6 +307,16 @@ TESS_API void NeuralFitImages(Pix *grey, int max_growth,
 // Returns the number of lines which were joined to their left neighbour.
 TESS_API int NeuralJoinLines(Pix *grey, std::vector<NeuralLine> *lines);
 
+// Removes the lines which show through from the other side of the leaf: the
+// network finds them as lines, but they are much fainter than the text of
+// the page. The contrast of a line is the difference between the grey levels
+// of its paper and of its darkest pixels. A line is removed if it has less
+// than 0.4 of the contrast of the text of the page, of which half of the
+// length of all lines has less. Text in pale ink or in pencil and a stamp
+// mostly have more and stay, and so does all the text of a page where most
+// of it is faint. Returns the number of lines which were removed.
+TESS_API int NeuralDropFaintLines(Pix *grey, std::vector<NeuralLine> *lines);
+
 // Removes the lines which are scraps of a picture and not text: the network
 // finds short lines in the hatching of a woodcut and in a halftone. A line is
 // removed if more than half of it lies inside an image, and if it is shorter
@@ -344,7 +354,8 @@ public:
     drop_edge_lines_ = drop;
   }
   // Finds the lines of the image, which may have any depth, and returns them
-  // in reading order with their blocks. Returns false if the image cannot be
+  // in reading order with their blocks. The lines which NeuralDropFaintLines
+  // removes are left out. Returns false if the image cannot be
   // used. If the lines of the first pass cover less than min_mask_fraction
   // of the image, which is so for a page that lies on its side, no lines are
   // returned. images may be nullptr. Otherwise it gets the images of the

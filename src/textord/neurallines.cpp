@@ -164,6 +164,10 @@ const float kPictureTextGap = 0.75f;
 const float kPictureTextOverlap = 0.3f;
 // and the lower one of both is at least this part of the higher one.
 const float kPictureTextHeight = 0.6f;
+// A line shows through from the other side of the leaf and is not text of
+// the page if its contrast is less than this part of the contrast of the
+// text of the page.
+const float kFaintLine = 0.4f;
 // Text and paper differ by at least this many grey levels.
 const int kMinContrast = 40;
 // The network works on bands of this many rows of the scaled page, with a
@@ -1747,6 +1751,42 @@ bool TextLevels(const int *histogram, int *dark, int *median) {
   return *median - *dark >= kMinContrast;
 }
 
+// Returns the contrast of a line: the difference between the grey level of
+// its paper, which a tenth of its pixels exceed, and the grey level of its
+// darkest hundredth. Returns -1 for a line outside the image.
+int LineContrast(const GreyImage &grey, const NeuralLine &line) {
+  int histogram[256] = {};
+  int64_t total = 0;
+  const int x0 = std::max(0, static_cast<int>(line.left));
+  const int x1 = std::min(grey.width, static_cast<int>(line.right) + 1);
+  for (int x = x0; x < x1; ++x) {
+    float upper;
+    float lower;
+    EdgesAt(line, x, &upper, &lower);
+    const int y0 = std::max(0, static_cast<int>(upper));
+    const int y1 = std::min(grey.height, static_cast<int>(lower) + 1);
+    for (int y = y0; y < y1; ++y) {
+      ++histogram[grey.At(x, y)];
+      ++total;
+    }
+  }
+  if (total == 0) {
+    return -1;
+  }
+  int dark = -1;
+  int64_t count = 0;
+  for (int i = 0; i < 256; ++i) {
+    count += histogram[i];
+    if (dark < 0 && count * 100 >= total) {
+      dark = i;
+    }
+    if (count * 10 >= total * 9) {
+      return i - dark;
+    }
+  }
+  return 255 - dark;
+}
+
 // Returns true if a vertical rule runs through the columns [x0, x1) from
 // top to bottom.
 bool HasRule(const GreyImage &grey, int x0, int x1, int top, int bottom,
@@ -2016,6 +2056,53 @@ int NeuralJoinLines(Pix *grey_pix, std::vector<NeuralLine> *lines) {
   return joined;
 }
 
+int NeuralDropFaintLines(Pix *grey_pix, std::vector<NeuralLine> *lines) {
+  const size_t num_lines = lines->size();
+  if (grey_pix == nullptr || pixGetDepth(grey_pix) != 8 || num_lines < 2) {
+    return 0;
+  }
+  const GreyImage grey = {pixGetData(grey_pix), pixGetWpl(grey_pix),
+                          pixGetWidth(grey_pix), pixGetHeight(grey_pix)};
+  std::vector<int> contrast(num_lines);
+  std::vector<std::pair<int, float>> lengths;
+  lengths.reserve(num_lines);
+  double length = 0.0;
+  for (size_t i = 0; i < num_lines; ++i) {
+    const NeuralLine &line = (*lines)[i];
+    contrast[i] = LineContrast(grey, line);
+    if (contrast[i] >= 0) {
+      lengths.emplace_back(contrast[i], line.right - line.left);
+      length += line.right - line.left;
+    }
+  }
+  if (lengths.empty()) {
+    return 0;
+  }
+  // The contrast of the text of the page: half of the length of its lines
+  // has less. So it is the contrast of the faint lines on a page where most
+  // of the text is faint, and nothing is removed from such a page.
+  std::sort(lengths.begin(), lengths.end());
+  int text_contrast = lengths.back().first;
+  double sum = 0.0;
+  for (const auto &entry : lengths) {
+    sum += entry.second;
+    if (2 * sum >= length) {
+      text_contrast = entry.first;
+      break;
+    }
+  }
+  const float min_contrast = kFaintLine * text_contrast;
+  std::vector<NeuralLine> kept;
+  kept.reserve(num_lines);
+  for (size_t i = 0; i < num_lines; ++i) {
+    if (contrast[i] < 0 || contrast[i] >= min_contrast) {
+      kept.push_back(std::move((*lines)[i]));
+    }
+  }
+  lines->swap(kept);
+  return static_cast<int>(num_lines - lines->size());
+}
+
 int NeuralDropPictureLines(const std::vector<NeuralImage> &images,
                            float line_height, std::vector<NeuralLine> *lines) {
   const size_t num_lines = lines->size();
@@ -2260,6 +2347,7 @@ bool NeuralLineFinder::FindLines(Pix *pix, std::vector<NeuralLine> *lines,
     lines->push_back(std::move(line));
   }
   last_joined_ = NeuralJoinLines(grey, lines);
+  NeuralDropFaintLines(grey, lines);
   if (images != nullptr) {
     NeuralDropPictureLines(*images, net_.line_height() / scale, lines);
   }
