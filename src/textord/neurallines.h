@@ -279,8 +279,10 @@ TESS_API float NeuralSecondScale(const std::vector<NeuralComponent> &components,
 // Puts lines into blocks and into reading order: sets the block of each line
 // and returns the indices of the lines in reading order. A block is a column
 // of lines which follow each other closely, with the short pieces beside its
-// lines. With the page as an image of 8 bits per pixel, a horizontal rule
-// between two lines ends a block.
+// lines. A line over several columns ends the blocks above it and is a block
+// of its own, but a single row of pieces between two wide lines is a row of
+// their block. With the page as an image of 8 bits per pixel, a horizontal
+// rule between two lines ends a block.
 TESS_API std::vector<int> NeuralOrderLines(std::vector<NeuralLine> *lines,
                                            Pix *grey = nullptr);
 
