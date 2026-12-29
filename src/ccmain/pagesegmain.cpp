@@ -413,6 +413,7 @@ bool Tesseract::NeuralSegmentPage(PageSegMode pageseg_mode,
         "integers\n");
     textord_neural_lines_int.set_value(false);
   }
+  neural_line_finder_->set_drop_edge_lines(textord_neural_lines_drop_edges);
   std::vector<NeuralLine> lines;
   std::vector<NeuralImage> images;
   const auto start_time = std::chrono::steady_clock::now();
@@ -476,9 +477,10 @@ bool Tesseract::NeuralSegmentPage(PageSegMode pageseg_mode,
     const std::chrono::duration<double> seconds =
         std::chrono::steady_clock::now() - start_time;
     tprintf(
-        "Line detection network: %zu lines, %zu images, %d joined, scale "
-        "%.3f, %d quarter turns, %.1f s\n",
+        "Line detection network: %zu lines, %zu images, %d joined, %d "
+        "dropped, scale %.3f, %d quarter turns, %.1f s\n",
         lines.size(), images.size(), neural_line_finder_->last_joined(),
+        neural_line_finder_->last_dropped(),
         neural_line_finder_->last_scale(), quarter_turns, seconds.count());
   }
   auto clip_x = [width, origin_x](float x) {

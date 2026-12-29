@@ -388,6 +388,52 @@ TEST_F(NeuralLinesTest, JoinLinesNotInColumn) {
   pixDestroy(&pix);
 }
 
+// Twelve lines of a page in an image which is 1000 pixels wide.
+static std::vector<NeuralLine> PageLines(float left, float right) {
+  std::vector<NeuralLine> lines;
+  for (int i = 0; i < 12; ++i) {
+    lines.push_back(MakeLine(left, 50 + 40 * i, right, 80 + 40 * i));
+  }
+  return lines;
+}
+
+// The lines of a strip of the neighbouring page are dropped, and a line which
+// the edge of the image cuts, but not a note in the margin.
+TEST_F(NeuralLinesTest, DropEdgeLines) {
+  std::vector<NeuralLine> lines = PageLines(100, 900);
+  for (int i = 0; i < 4; ++i) {
+    lines.push_back(MakeLine(0, 50 + 40 * i, 60, 80 + 40 * i));
+  }
+  lines.push_back(MakeLine(20, 300, 70, 330));
+  lines.push_back(MakeLine(930, 50, 1000, 80));
+  lines.push_back(MakeLine(920, 200, 960, 230));
+  EXPECT_EQ(NeuralDropEdgeLines(1000, &lines), 6);
+  ASSERT_EQ(lines.size(), 13u);
+  for (size_t i = 0; i < 12; ++i) {
+    EXPECT_FLOAT_EQ(lines[i].left, 100.0f);
+  }
+  EXPECT_FLOAT_EQ(lines[12].left, 920.0f);
+  EXPECT_EQ(NeuralDropEdgeLines(1000, &lines), 0);
+}
+
+// A column which reaches the edge of a closely cut image stays, and so do
+// the lines of a page with few long lines.
+TEST_F(NeuralLinesTest, DropEdgeLinesKeepsColumns) {
+  std::vector<NeuralLine> lines = PageLines(300, 900);
+  for (int i = 0; i < 12; ++i) {
+    lines.push_back(MakeLine(0, 50 + 40 * i, 280, 80 + 40 * i));
+  }
+  EXPECT_EQ(NeuralDropEdgeLines(1000, &lines), 0);
+  EXPECT_EQ(lines.size(), 24u);
+  lines = PageLines(100, 900);
+  lines.resize(9);
+  for (int i = 0; i < 4; ++i) {
+    lines.push_back(MakeLine(0, 50 + 40 * i, 60, 80 + 40 * i));
+  }
+  EXPECT_EQ(NeuralDropEdgeLines(1000, &lines), 0);
+  EXPECT_EQ(lines.size(), 13u);
+}
+
 // Returns the next of a row of numbers in [0, 1) which look random.
 static float NextRandom(uint32_t *state) {
   *state = *state * 1664525u + 1013904223u;

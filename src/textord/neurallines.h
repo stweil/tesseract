@@ -291,6 +291,15 @@ TESS_API void NeuralFitImages(Pix *grey, int max_growth,
 // Returns the number of lines which were joined to their left neighbour.
 TESS_API int NeuralJoinLines(Pix *grey, std::vector<NeuralLine> *lines);
 
+// Removes the lines which lie beside the page itself, at the left or right
+// edge of an image of the given width: the lines of a strip of the
+// neighbouring page, which the scan of a bound volume shows beyond the fold,
+// and lines which the edge of the image cuts. The page itself goes from the
+// left ends to the right ends of its long lines. Nothing is removed on a
+// side where it starts far from the edge, or from a page with few long lines.
+// Returns the number of lines which were removed.
+TESS_API int NeuralDropEdgeLines(int width, std::vector<NeuralLine> *lines);
+
 class TESS_API NeuralLineFinder {
 public:
   // Loads the network. Returns false on failure.
@@ -299,6 +308,10 @@ public:
   }
   NeuralLineNet &net() {
     return net_;
+  }
+  // FindLines leaves out the lines which NeuralDropEdgeLines removes.
+  void set_drop_edge_lines(bool drop) {
+    drop_edge_lines_ = drop;
   }
   // Finds the lines of the image, which may have any depth, and returns them
   // in reading order with their blocks. Returns false if the image cannot be
@@ -323,6 +336,10 @@ public:
   int last_joined() const {
     return last_joined_;
   }
+  // Number of lines which the last call of FindLines left out at the edges.
+  int last_dropped() const {
+    return last_dropped_;
+  }
 
 private:
   // Runs the network on the image scaled by scale and returns the components
@@ -334,6 +351,8 @@ private:
   NeuralLineNet net_;
   mutable float last_scale_ = 0.0f;
   mutable int last_joined_ = 0;
+  mutable int last_dropped_ = 0;
+  bool drop_edge_lines_ = false;
   mutable float last_mask_fraction_ = 0.0f;
 };
 
