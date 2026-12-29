@@ -48,6 +48,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <numeric>
@@ -103,9 +104,20 @@ const float kColumnDistance = 3.0f;
 const float kColumnRows = 2.7f;
 const float kColumnShift = 0.6f;
 // A vertical rule is dark in at least this part of its rows, and a pixel of
-// it is darker than the paper by at least this part of the contrast.
+// it is darker than the paper by at least this part of the contrast. A
+// horizontal rule is dark in the same part of its columns.
 const float kRuleFill = 0.85f;
 const float kRuleContrast = 0.25f;
+// A horizontal rule between two lines may lean, so it is looked for in pieces
+// of this many line heights of the width which the lines share. Its rows in
+// two neighbouring pieces differ by at most kRuleShift line heights or
+// kRuleShiftPixels pixels.
+const float kRulePiece = 4.0f;
+const float kRuleShift = 0.15f;
+const float kRuleShiftPixels = 3.0f;
+// A line which is narrower than this part of a line above or below it is a
+// piece of a row for that line, not a column.
+const float kColumnPart = 0.25f;
 // A line which is at least this part of the image wide and does not touch
 // the left or right edge of the image is a line of the page itself. With
 // fewer than kMinBodyLines of them no line is dropped at the edges.
@@ -1174,7 +1186,59 @@ std::vector<std::pair<float, float>> NeuralBaseline(const NeuralLine &line,
   return result;
 }
 
-std::vector<int> NeuralOrderLines(std::vector<NeuralLine> *lines_ptr) {
+static int DarkLevel(Pix *grey);
+
+// Returns true if a horizontal rule lies between the line a and the line b
+// below it: a row of pixels between the middle of a and the upper quarter of
+// b which is dark over the width which the two lines share. Pixels up to the
+// grey level dark are dark.
+static bool RuleBetween(Pix *grey, int dark, const NeuralLine &a,
+                        const NeuralLine &b, float line_height) {
+  const int x0 = std::max(0, static_cast<int>(std::max(a.left, b.left)));
+  const int x1 =
+      std::min(pixGetWidth(grey), static_cast<int>(std::min(a.right, b.right)));
+  if (x1 - x0 < 2 * line_height) {
+    return false;
+  }
+  const int y0 = std::max(0, static_cast<int>((a.top + a.bottom) / 2) + 1);
+  const int y1 = std::min(pixGetHeight(grey),
+                          static_cast<int>(b.top + 0.25f * (b.bottom - b.top)));
+  if (y1 - y0 < 2) {
+    return false;
+  }
+  const int pieces = std::max(
+      1, static_cast<int>(std::lround((x1 - x0) / (kRulePiece * line_height))));
+  const float max_shift = std::max(kRuleShiftPixels, kRuleShift * line_height);
+  const int wpl = pixGetWpl(grey);
+  const l_uint32 *data = pixGetData(grey);
+  int last_row = 0;
+  for (int k = 0; k < pieces; ++k) {
+    const int left = x0 + static_cast<int64_t>(x1 - x0) * k / pieces;
+    const int right = x0 + static_cast<int64_t>(x1 - x0) * (k + 1) / pieces;
+    int best = -1;
+    int best_row = y0;
+    for (int y = y0; y < y1; ++y) {
+      const l_uint32 *row = data + static_cast<size_t>(y) * wpl;
+      int count = 0;
+      for (int x = left; x < right; ++x) {
+        count += static_cast<int>(GET_DATA_BYTE(row, x)) <= dark;
+      }
+      if (count > best) {
+        best = count;
+        best_row = y;
+      }
+    }
+    if (best < kRuleFill * (right - left) ||
+        (k > 0 && std::abs(best_row - last_row) > max_shift)) {
+      return false;
+    }
+    last_row = best_row;
+  }
+  return true;
+}
+
+std::vector<int> NeuralOrderLines(std::vector<NeuralLine> *lines_ptr,
+                                  Pix *grey) {
   std::vector<NeuralLine> &lines = *lines_ptr;
   const size_t n = lines.size();
   std::vector<int> by_y(n);
@@ -1218,12 +1282,20 @@ std::vector<int> NeuralOrderLines(std::vector<NeuralLine> *lines_ptr) {
   }
   // a spans the row of b: a overlaps b and another line of the row of b. Such
   // a line, a heading over two columns for example, ends the blocks above it.
+  // Lines which are much narrower than a do not count: a number at the end of
+  // a line or a speck beside it is no column.
+  auto is_column = [&lines](int a, int b) {
+    return lines[b].right - lines[b].left >=
+           kColumnPart * (lines[a].right - lines[a].left);
+  };
   Flags spans(n);
   for (size_t a = 0; a < n; ++a) {
     for (size_t k = 0; k < n; ++k) {
-      if (same_column(a, k)) {
+      if (same_column(a, k) && is_column(a, k)) {
         for (int b : row_mates[k]) {
-          spans(a, b) = same_column(a, b);
+          if (same_column(a, b) && is_column(a, b)) {
+            spans(a, b) = true;
+          }
         }
       }
     }
@@ -1262,7 +1334,21 @@ std::vector<int> NeuralOrderLines(std::vector<NeuralLine> *lines_ptr) {
     prev[best] = a;
     next[a] = best;
   }
+  // A horizontal rule between two lines ends the block.
+  if (grey != nullptr && pixGetDepth(grey) == 8) {
+    const int dark = DarkLevel(grey);
+    for (size_t a = 0; a < n; ++a) {
+      const int b = next[a];
+      if (b >= 0 && RuleBetween(grey, dark, lines[a], lines[b], line_height)) {
+        next[a] = -1;
+        prev[b] = -1;
+      }
+    }
+  }
   // The chains are the blocks.
+  for (auto &line : lines) {
+    line.block = -1;
+  }
   std::vector<std::vector<int>> blocks;
   for (int a : by_y) {
     if (prev[a] >= 0 || lines[a].block >= 0) {
@@ -1280,6 +1366,68 @@ std::vector<int> NeuralOrderLines(std::vector<NeuralLine> *lines_ptr) {
       blocks.push_back({static_cast<int>(a)});
     }
   }
+  // A line which is a block of its own and lies in the row of a line of a
+  // larger block, within the width of that block, is a piece of that row. It
+  // joins the block of the nearest such line.
+  const size_t num_chains = blocks.size();
+  std::vector<float> block_left(num_chains), block_right(num_chains);
+  for (size_t i = 0; i < num_chains; ++i) {
+    block_left[i] = std::numeric_limits<float>::max();
+    block_right[i] = std::numeric_limits<float>::lowest();
+    for (int k : blocks[i]) {
+      block_left[i] = std::min(block_left[i], lines[k].left);
+      block_right[i] = std::max(block_right[i], lines[k].right);
+    }
+  }
+  // The line of a chain in whose row a piece lies, and the pieces of a line.
+  std::vector<int> anchor(n, -1);
+  std::vector<std::vector<int>> pieces(n);
+  for (size_t p = 0; p < n; ++p) {
+    if (blocks[lines[p].block].size() != 1) {
+      continue;
+    }
+    int best = -1;
+    float best_distance = std::numeric_limits<float>::max();
+    for (int j : row_mates[p]) {
+      const int block = lines[j].block;
+      if (blocks[block].size() < 2 ||
+          lines[p].left < block_left[block] - line_height ||
+          lines[p].right > block_right[block] + line_height) {
+        continue;
+      }
+      const float distance = std::max({lines[p].left - lines[j].right,
+                                       lines[j].left - lines[p].right, 0.0f});
+      if (distance < best_distance) {
+        best_distance = distance;
+        best = j;
+      }
+    }
+    if (best >= 0) {
+      anchor[p] = anchor[best] >= 0 ? anchor[best] : best;
+      pieces[anchor[p]].push_back(p);
+      lines[p].block = lines[best].block;
+    }
+  }
+  std::vector<std::vector<int>> merged;
+  for (const auto &chain : blocks) {
+    if (anchor[chain[0]] >= 0) {
+      continue;
+    }
+    std::vector<int> block;
+    for (int k : chain) {
+      std::vector<int> row = pieces[k];
+      row.push_back(k);
+      std::stable_sort(row.begin(), row.end(), [&lines](int a, int b) {
+        return lines[a].left < lines[b].left;
+      });
+      block.insert(block.end(), row.begin(), row.end());
+    }
+    for (int k : block) {
+      lines[k].block = merged.size();
+    }
+    merged.push_back(std::move(block));
+  }
+  blocks.swap(merged);
   std::vector<int> result;
   result.reserve(n);
   for (int block : OrderBlocks(blocks, lines, line_height)) {
@@ -1988,11 +2136,11 @@ bool NeuralLineFinder::FindLines(Pix *pix, std::vector<NeuralLine> *lines,
     lines->push_back(std::move(line));
   }
   last_joined_ = NeuralJoinLines(grey, lines);
-  pixDestroy(&grey);
   if (drop_edge_lines_) {
     last_dropped_ = NeuralDropEdgeLines(width, lines);
   }
-  const std::vector<int> order = NeuralOrderLines(lines);
+  const std::vector<int> order = NeuralOrderLines(lines, grey);
+  pixDestroy(&grey);
   std::vector<NeuralLine> sorted;
   sorted.reserve(lines->size());
   for (int i : order) {

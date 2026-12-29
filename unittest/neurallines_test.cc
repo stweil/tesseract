@@ -322,6 +322,63 @@ static void DrawText(Pix *pix, int left, int right, int top, int bottom) {
   }
 }
 
+// A number at the end of a line is a piece of that row: it does not end the
+// block above it, and it belongs to the block.
+TEST_F(NeuralLinesTest, BlockWithPieceOfRow) {
+  std::vector<NeuralLine> lines;
+  lines.push_back(MakeLine(100, 100, 500, 130)); // 0: line 1
+  lines.push_back(MakeLine(430, 142, 500, 168)); // 1: number after line 2
+  lines.push_back(MakeLine(100, 140, 400, 170)); // 2: line 2
+  lines.push_back(MakeLine(100, 180, 500, 210)); // 3: line 3
+  const std::vector<int> order = NeuralOrderLines(&lines);
+  EXPECT_EQ(order, std::vector<int>({0, 2, 1, 3}));
+  EXPECT_EQ(lines[0].block, 0);
+  EXPECT_EQ(lines[1].block, 0);
+  EXPECT_EQ(lines[2].block, 0);
+  EXPECT_EQ(lines[3].block, 0);
+}
+
+// A piece beside a block, outside its width, stays a block of its own.
+TEST_F(NeuralLinesTest, BlockWithoutLineBeside) {
+  std::vector<NeuralLine> lines;
+  lines.push_back(MakeLine(100, 100, 500, 130));
+  lines.push_back(MakeLine(100, 140, 500, 170));
+  lines.push_back(MakeLine(100, 180, 500, 210));
+  lines.push_back(MakeLine(560, 142, 640, 168));
+  NeuralOrderLines(&lines);
+  EXPECT_EQ(lines[0].block, lines[1].block);
+  EXPECT_EQ(lines[1].block, lines[2].block);
+  EXPECT_NE(lines[3].block, lines[1].block);
+}
+
+// A horizontal rule between two lines ends the block, text does not.
+TEST_F(NeuralLinesTest, BlockEndsAtRule) {
+  Pix *pix = WhitePage();
+  DrawText(pix, 55, 545, 55, 75);
+  DrawText(pix, 55, 545, 95, 115);
+  DrawText(pix, 55, 545, 135, 155);
+  std::vector<NeuralLine> lines;
+  lines.push_back(MakeLine(50, 50, 550, 80));
+  lines.push_back(MakeLine(50, 90, 550, 120));
+  lines.push_back(MakeLine(50, 130, 550, 160));
+  NeuralOrderLines(&lines, pix);
+  EXPECT_EQ(lines[0].block, lines[1].block);
+  EXPECT_EQ(lines[1].block, lines[2].block);
+  // The rule leans by a pixel.
+  for (int x = 40; x < 560; ++x) {
+    const int y = 84 + (x - 40) / 260;
+    pixSetPixel(pix, x, y, 0);
+    pixSetPixel(pix, x, y + 1, 0);
+  }
+  NeuralOrderLines(&lines, pix);
+  EXPECT_NE(lines[0].block, lines[1].block);
+  EXPECT_EQ(lines[1].block, lines[2].block);
+  // Without the image the rule is not seen.
+  NeuralOrderLines(&lines);
+  EXPECT_EQ(lines[0].block, lines[1].block);
+  pixDestroy(&pix);
+}
+
 // A line which the network cut in two although its text has no gap.
 TEST_F(NeuralLinesTest, JoinLines) {
   Pix *pix = WhitePage();

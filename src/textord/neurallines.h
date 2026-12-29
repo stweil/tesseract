@@ -265,8 +265,12 @@ TESS_API void NeuralFindComponents(const std::vector<uint8_t> &mask, int height,
                                    std::vector<NeuralComponent> *components);
 
 // Puts lines into blocks and into reading order: sets the block of each line
-// and returns the indices of the lines in reading order.
-TESS_API std::vector<int> NeuralOrderLines(std::vector<NeuralLine> *lines);
+// and returns the indices of the lines in reading order. A block is a column
+// of lines which follow each other closely, with the short pieces beside its
+// lines. With the page as an image of 8 bits per pixel, a horizontal rule
+// between two lines ends a block.
+TESS_API std::vector<int> NeuralOrderLines(std::vector<NeuralLine> *lines,
+                                           Pix *grey = nullptr);
 
 // Returns the baseline of a line as points from left to right. The baseline
 // lies drop pixels above the lower edge. It is smoothed, and points which are
