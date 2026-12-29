@@ -312,12 +312,13 @@ static Pix *WhitePage() {
 }
 
 // Draws text as strokes of 2 pixels every 6 pixels from left to right in the
-// rows from top to bottom.
-static void DrawText(Pix *pix, int left, int right, int top, int bottom) {
+// rows from top to bottom, in black or with the given grey level.
+static void DrawText(Pix *pix, int left, int right, int top, int bottom,
+                     int level = 0) {
   for (int x = left; x + 2 <= right; x += 6) {
     for (int y = top; y < bottom; ++y) {
-      pixSetPixel(pix, x, y, 0);
-      pixSetPixel(pix, x + 1, y, 0);
+      pixSetPixel(pix, x, y, level);
+      pixSetPixel(pix, x + 1, y, level);
     }
   }
 }
@@ -566,6 +567,44 @@ TEST_F(NeuralLinesTest, DropPictureLines) {
   images.clear();
   EXPECT_EQ(NeuralDropPictureLines(images, 40.0f, &lines), 0);
   EXPECT_EQ(lines.size(), 2u);
+}
+
+// A line with a third of the contrast of the text of the page shows through
+// from the other side of the leaf and is removed.
+TEST_F(NeuralLinesTest, DropFaintLines) {
+  Pix *pix = WhitePage();
+  DrawText(pix, 55, 545, 55, 75);
+  DrawText(pix, 55, 545, 95, 115);
+  DrawText(pix, 55, 545, 135, 155, 170);
+  std::vector<NeuralLine> lines;
+  lines.push_back(MakeLine(50, 50, 550, 80));
+  lines.push_back(MakeLine(50, 130, 550, 160));
+  lines.push_back(MakeLine(50, 90, 550, 120));
+  EXPECT_EQ(NeuralDropFaintLines(pix, &lines), 1);
+  ASSERT_EQ(lines.size(), 2u);
+  EXPECT_FLOAT_EQ(lines[0].top, 50.0f);
+  EXPECT_FLOAT_EQ(lines[1].top, 90.0f);
+  // Text with half of the contrast stays: pale ink, a pencil, a stamp.
+  DrawText(pix, 55, 545, 135, 155, 120);
+  lines.push_back(MakeLine(50, 130, 550, 160));
+  EXPECT_EQ(NeuralDropFaintLines(pix, &lines), 0);
+  EXPECT_EQ(lines.size(), 3u);
+  pixDestroy(&pix);
+}
+
+// A page where most of the text is faint keeps it beside a short dark line.
+TEST_F(NeuralLinesTest, DropFaintLinesKeepsFaintPage) {
+  Pix *pix = WhitePage();
+  DrawText(pix, 55, 545, 55, 75, 170);
+  DrawText(pix, 55, 545, 95, 115, 170);
+  DrawText(pix, 55, 155, 135, 155);
+  std::vector<NeuralLine> lines;
+  lines.push_back(MakeLine(50, 50, 550, 80));
+  lines.push_back(MakeLine(50, 90, 550, 120));
+  lines.push_back(MakeLine(50, 130, 160, 160));
+  EXPECT_EQ(NeuralDropFaintLines(pix, &lines), 0);
+  EXPECT_EQ(lines.size(), 3u);
+  pixDestroy(&pix);
 }
 
 // A column which reaches the edge of a closely cut image stays, and so do
