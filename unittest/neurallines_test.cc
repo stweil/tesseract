@@ -135,6 +135,18 @@ static NeuralLine MakeLine(float left, float top, float right, float bottom) {
   return line;
 }
 
+// A line which rises (negative) or falls by slope from left to right.
+static NeuralLine MakeSlantedLine(float left, float top, float right,
+                                  float bottom, float slope) {
+  NeuralLine line = MakeLine(left, top, right, bottom);
+  const float shift = slope * (right - left);
+  line.upper[1] += shift;
+  line.lower[1] += shift;
+  line.top = std::min(line.upper[0], line.upper[1]);
+  line.bottom = std::max(line.lower[0], line.lower[1]);
+  return line;
+}
+
 class NeuralLinesTest : public testing::Test {
 protected:
   void SetUp() override {
@@ -381,9 +393,52 @@ TEST_F(NeuralLinesTest, BlocksOfTwoShortColumns) {
   EXPECT_NE(lines[5].block, lines[0].block);
 }
 
-// On a slanted page the boxes of lines which follow each other overlap. They
-// are no rows of pieces, and they stay in their order.
-TEST_F(NeuralLinesTest, ReadingOrderOfSlantedLines) {
+// On a slanted page the boxes of the lines of a block overlap by more than
+// half, and the block is still one block. It ends at a gap.
+TEST_F(NeuralLinesTest, BlocksOfSlantedPage) {
+  for (float slope : {0.15f, -0.15f}) {
+    std::vector<NeuralLine> lines;
+    for (int i = 0; i < 9; ++i) {
+      // Lines 30 high every 40 pixels, a gap of 50 pixels more after six.
+      const float top = 100 + 40 * i + (i < 6 ? 0 : 50);
+      lines.push_back(MakeSlantedLine(100, top, 500, top + 30, slope));
+    }
+    // The boxes of the first and the third line overlap as well.
+    EXPECT_GT(lines[0].bottom, lines[2].top);
+    const std::vector<int> order = NeuralOrderLines(&lines);
+    EXPECT_EQ(order, std::vector<int>({0, 1, 2, 3, 4, 5, 6, 7, 8}));
+    for (int i = 0; i < 9; ++i) {
+      EXPECT_EQ(lines[i].block, i < 6 ? 0 : 1) << "line " << i;
+    }
+  }
+}
+
+// The pieces of a row of a slanted page lie on different levels: the box of
+// the number at the end of row 2 lies beside row 3.
+TEST_F(NeuralLinesTest, RowOfPiecesOnSlantedPage) {
+  const float slope = 0.15f;
+  auto at = [slope](float left, float top, float right, float bottom) {
+    const float shift = slope * (left - 100);
+    return MakeSlantedLine(left, top + shift, right, bottom + shift, slope);
+  };
+  std::vector<NeuralLine> lines;
+  lines.push_back(at(100, 100, 500, 130)); // 0: line 1
+  lines.push_back(at(380, 140, 500, 170)); // 1: number of row 2
+  lines.push_back(at(100, 140, 230, 170)); // 2: label of row 2
+  lines.push_back(at(100, 180, 500, 210)); // 3: line 3
+  lines.push_back(at(100, 220, 500, 250)); // 4: line 4
+  EXPECT_GT(lines[1].top, lines[3].top);
+  EXPECT_LT(lines[1].bottom, lines[3].bottom);
+  const std::vector<int> order = NeuralOrderLines(&lines);
+  EXPECT_EQ(order, std::vector<int>({0, 2, 1, 3, 4}));
+  for (const auto &line : lines) {
+    EXPECT_EQ(line.block, 0);
+  }
+}
+
+// Lines which follow each other may overlap by more than half, on a warped
+// page for example. They are no rows of pieces, and they stay in their order.
+TEST_F(NeuralLinesTest, ReadingOrderOfOverlappingLines) {
   std::vector<NeuralLine> lines;
   for (int i = 0; i < 6; ++i) {
     lines.push_back(MakeLine(100, 100 + 20 * i, 500, 150 + 20 * i));
