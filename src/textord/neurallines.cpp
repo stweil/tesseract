@@ -130,6 +130,9 @@ const float kRuleShiftPixels = 3.0f;
 // A line which is narrower than this part of a line above or below it is a
 // piece of a row for that line, not a column.
 const float kColumnPart = 0.25f;
+// A line which is at least this many times as wide as it is high tells the
+// slope of the text.
+const float kSlopeWidth = 10.0f;
 // A line which is at least this part of the image wide and does not touch
 // the left or right edge of the image is a line of the page itself. With
 // fewer than kMinBodyLines of them no line is dropped at the edges.
@@ -1218,6 +1221,69 @@ std::vector<std::pair<float, float>> NeuralBaseline(const NeuralLine &line,
 
 static int DarkLevel(Pix *grey);
 
+// A line as a straight band: a point in the middle of the line, the slope of
+// the band and how far the edges of the line reach above (negative) and below
+// the straight line through that point.
+struct LineBand {
+  float x = 0.0f;
+  float y = 0.0f;
+  float slope = 0.0f;
+  float above = 0.0f;
+  float below = 0.0f;
+};
+
+// Sets the slope of the band of a line and how far the line reaches above and
+// below the straight line with that slope.
+static void SetBandSlope(const NeuralLine &line, float slope, LineBand *band) {
+  band->slope = slope;
+  if (line.x.empty()) {
+    band->above = line.top - band->y;
+    band->below = line.bottom - band->y;
+    return;
+  }
+  band->above = std::numeric_limits<float>::max();
+  band->below = std::numeric_limits<float>::lowest();
+  for (size_t i = 0; i < line.x.size(); ++i) {
+    const float y = band->y + slope * (line.x[i] - band->x);
+    band->above = std::min(band->above, line.upper[i] - y);
+    band->below = std::max(band->below, line.lower[i] - y);
+  }
+}
+
+// Returns the band of a line with the slope of the straight line which fits
+// the middle of the line best.
+static LineBand FitBand(const NeuralLine &line) {
+  LineBand band;
+  band.x = (line.left + line.right) / 2;
+  band.y = (line.top + line.bottom) / 2;
+  const size_t n = line.x.size();
+  double slope = 0.0;
+  if (n > 0) {
+    double mean_x = 0.0;
+    double mean_y = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+      mean_x += line.x[i];
+      mean_y += (line.upper[i] + line.lower[i]) / 2;
+    }
+    mean_x /= n;
+    mean_y /= n;
+    double sum_xx = 0.0;
+    double sum_xy = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+      const double dx = line.x[i] - mean_x;
+      sum_xx += dx * dx;
+      sum_xy += dx * ((line.upper[i] + line.lower[i]) / 2 - mean_y);
+    }
+    band.x = mean_x;
+    band.y = mean_y;
+    if (sum_xx > 0.0) {
+      slope = sum_xy / sum_xx;
+    }
+  }
+  SetBandSlope(line, slope, &band);
+  return band;
+}
+
 // Returns true if a horizontal rule lies between the line a and the line b
 // below it: a row of pixels between the middle of a and the upper quarter of
 // b which is dark over the width which the two lines share. Pixels up to the
@@ -1289,7 +1355,48 @@ std::vector<int> NeuralOrderLines(std::vector<NeuralLine> *lines_ptr,
     }
     return by_y;
   }
+  // On a slanted page the boxes of lines which follow each other overlap, as
+  // the boxes of the pieces of a row do on a level page, and the pieces of a
+  // row lie on different levels. So the lines are compared as straight bands
+  // with the slope of the text: a long line has its own slope, a short one
+  // the slope of the long lines of the page.
+  std::vector<LineBand> bands(n);
+  std::vector<uint8_t> is_long(n, 0);
+  std::vector<float> slopes;
+  for (size_t i = 0; i < n; ++i) {
+    bands[i] = FitBand(lines[i]);
+    is_long[i] = lines[i].right - lines[i].left >=
+                 kSlopeWidth * (bands[i].below - bands[i].above);
+    if (is_long[i]) {
+      slopes.push_back(bands[i].slope);
+    }
+  }
+  const float page_slope = Median(slopes);
+  for (size_t i = 0; i < n; ++i) {
+    if (!is_long[i]) {
+      SetBandSlope(lines[i], page_slope, &bands[i]);
+    }
+    heights[i] = bands[i].below - bands[i].above;
+  }
   const float line_height = Median(heights);
+  // How far the band of b lies below the band of a: from the lower edge of a
+  // to the upper edge of b (gap) and from middle to middle (down). Both bands
+  // get the slope of the wider line for that.
+  auto offset = [&](int a, int b) {
+    const float width_a = lines[a].right - lines[a].left;
+    const float width_b = lines[b].right - lines[b].left;
+    const int wider =
+        width_a > width_b || (width_a == width_b && a < b) ? a : b;
+    return bands[b].y - bands[a].y -
+           bands[wider].slope * (bands[b].x - bands[a].x);
+  };
+  auto gap = [&](int a, int b) {
+    return offset(a, b) + bands[b].above - bands[a].below;
+  };
+  auto down = [&](int a, int b) {
+    return offset(a, b) + (bands[b].above + bands[b].below) / 2 -
+           (bands[a].above + bands[a].below) / 2;
+  };
   // a and b share a column / a row: they overlap by more than half of the
   // narrower / lower one.
   Flags same_column(n), same_row(n);
@@ -1301,7 +1408,7 @@ std::vector<int> NeuralOrderLines(std::vector<NeuralLine> *lines_ptr,
       const float ox =
           std::min(la.right, lb.right) - std::max(la.left, lb.left);
       const float oy =
-          std::min(la.bottom, lb.bottom) - std::max(la.top, lb.top);
+          std::min({-gap(a, b), -gap(b, a), heights[a], heights[b]});
       same_column(a, b) =
           ox > 0.5f * std::min(la.right - la.left, lb.right - lb.left);
       same_row(a, b) = a != b && oy > 0.5f * std::min(heights[a], heights[b]);
@@ -1332,18 +1439,17 @@ std::vector<int> NeuralOrderLines(std::vector<NeuralLine> *lines_ptr,
   }
   // b follows a: it lies closely below a in the same column.
   auto follows = [&](int a, int b) {
-    return same_column(a, b) && cy[b] > cy[a] &&
-           lines[b].top - lines[a].bottom < 0.8f * line_height &&
-           !same_row(a, b);
+    return same_column(a, b) && down(a, b) > 0 &&
+           gap(a, b) < 0.8f * line_height && !same_row(a, b);
   };
   // A row which a line spans is the start or the end of columns only if one
   // of its lines goes on in its column on the other side, with a line which
   // does not span the row itself. Otherwise it is a single row between wide
   // lines, a label and its number in a table for example, and no block ends
-  // there. The lines of such a row lie side by side: on a slanted page the
-  // boxes of lines which follow each other share a row as well, and these
-  // stay as they are. The first line of the row goes on with the block, the
-  // others are its pieces.
+  // there. The lines of such a row lie side by side: lines which follow each
+  // other share a row as well if they overlap by more than half, on a warped
+  // page for example, and these stay as they are. The first line of the row
+  // goes on with the block, the others are its pieces.
   std::vector<uint8_t> goes_up(n, 0), goes_down(n, 0);
   for (size_t a = 0; a < n; ++a) {
     for (size_t b = 0; b < n; ++b) {
@@ -1359,7 +1465,8 @@ std::vector<int> NeuralOrderLines(std::vector<NeuralLine> *lines_ptr,
       if (!spans(a, b) || same_row(a, b)) {
         continue;
       }
-      const std::vector<uint8_t> &goes_on = cy[b] > cy[a] ? goes_down : goes_up;
+      const std::vector<uint8_t> &goes_on =
+          down(a, b) > 0 ? goes_down : goes_up;
       bool columns = goes_on[b];
       bool first = true;
       for (int mate : row_mates[b]) {
@@ -1381,12 +1488,11 @@ std::vector<int> NeuralOrderLines(std::vector<NeuralLine> *lines_ptr,
   // a in the same column.
   const float kInf = std::numeric_limits<float>::infinity();
   auto cost = [&](int a, int b) {
-    const float gap = lines[b].top - lines[a].bottom;
     if (!follows(a, b) || spans(a, b) || spans(b, a)) {
       return kInf;
     }
-    return std::max(gap, -line_height) * 4 +
-           std::fabs(lines[a].left - lines[b].left) * 0.01f + cy[b] - cy[a];
+    return std::max(gap(a, b), -line_height) * 4 +
+           std::fabs(lines[a].left - lines[b].left) * 0.01f + down(a, b);
   };
   // Each line gets the nearest line below, and each line keeps the nearest
   // line above.
