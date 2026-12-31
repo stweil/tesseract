@@ -248,6 +248,9 @@ struct NeuralLine {
 // An image which the network found: its bounding box.
 struct NeuralImage {
   float left = 0.0f, top = 0.0f, right = 0.0f, bottom = 0.0f;
+  // If the image is an initial, the index of the first of the text lines
+  // beside it, else -1. Set by NeuralFindInitials.
+  int initial_line = -1;
 };
 
 // A part of the mask which is connected by edges of pixels.
@@ -334,6 +337,35 @@ TESS_API int NeuralDropFaintLines(Pix *grey, std::vector<NeuralLine> *lines);
 TESS_API int NeuralDropPictureLines(const std::vector<NeuralImage> &images,
                                     float line_height,
                                     std::vector<NeuralLine> *lines);
+
+// Finds the images which are initials: the large first letter of a text,
+// often a woodcut, which the network takes for a picture, with the first
+// lines of the text beside it. An image is an initial if it is 1.5 to 12 text
+// lines high and about as wide as high, if no line crosses it and no text
+// lies directly to its left, and if lines start at its right edge, the first
+// of them at its top. For an initial in a frame the first line may start in the
+// upper half instead, if the last of the lines beside it ends at its foot.
+// Sets initial_line of each image to the index of the first line beside it,
+// or to -1. Returns the number of initials.
+TESS_API int NeuralFindInitials(const std::vector<NeuralLine> &lines,
+                                std::vector<NeuralImage> *images);
+
+// Finds the initials which the network does not mark as an image: plain
+// large letters two or three lines high. Such a letter stands in the indent
+// of the first lines of a block: two to twelve lines which start at about
+// the same place, with the next line of the block starting at least a line
+// height further left below them. If those lines end their block, the nearest
+// text above them which starts further left tells where the margin is. The
+// letter is one connected part of the binary image which is at least 1.6 line
+// heights high, starts in the indent beside the first of those lines and ends
+// before the text and above the next line, and which is no letter of a large
+// word that is a line of its own.
+// Appends an image with initial_line for each such letter which is not an
+// image yet. The lines are in reading order with their blocks set. Returns
+// the number of initials which were added.
+TESS_API int NeuralFindPlainInitials(const std::vector<NeuralLine> &lines,
+                                     Pix *binary,
+                                     std::vector<NeuralImage> *images);
 
 // Removes the lines which lie beside the page itself, at the left or right
 // edge of an image of the given width: the lines of a strip of the

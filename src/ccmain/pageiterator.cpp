@@ -406,6 +406,12 @@ PolyBlockType PageIterator::BlockType() const {
   return it_->block()->block->pdblk.poly_block()->isA();
 }
 
+/** Returns true if the current block is an initial (drop capital). */
+bool PageIterator::BlockIsDropcap() const {
+  return it_->block() != nullptr && it_->block()->block != nullptr &&
+         it_->block()->block->drop_cap();
+}
+
 /** Returns the polygon outline of the current block. The returned Pta must
  *  be ptaDestroy-ed after use. */
 Pta *PageIterator::BlockPolygon() const {

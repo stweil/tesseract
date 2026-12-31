@@ -494,9 +494,84 @@ bool Tesseract::NeuralSegmentPage(PageSegMode pageseg_mode,
   // The upright binary page, which shows where the characters stand.
   Image binary = pixRotateOrth(pix_binary_, quarter_turns);
   BLOCK_IT block_it(blocks);
+  // Adds a block for an image after the last block. A block which is not
+  // text has one row with one word.
+  auto add_image_block = [&](const NeuralImage &image) {
+    const TBOX box(clip_x(image.left), clip_y(image.bottom),
+                   clip_x(image.right), clip_y(image.top));
+    if (box.width() < 2 || box.height() < 2) {
+      return;
+    }
+    auto *block = new BLOCK("", true, 0, 0, box.left(), box.bottom(),
+                            box.right(), box.top());
+    block->pdblk.set_poly_block(new POLY_BLOCK(box, PT_FLOWING_IMAGE));
+    block->set_right_to_left(right_to_left());
+    block->set_re_rotation(re_rotation);
+    block->set_drop_cap(image.initial_line >= 0);
+    int32_t xstarts[2] = {box.left(), box.right()};
+    double coeffs[3] = {0.0, 0.0, static_cast<double>(box.bottom())};
+    const float box_height = box.height();
+    auto *row = new ROW(1, xstarts, coeffs, box_height / 2.0f,
+                        box_height / 4.0f, box_height / 4.0f, 0, 1);
+    C_BLOB_LIST blobs;
+    C_BLOB_IT blob_it(&blobs);
+    blob_it.add_after_then_move(C_BLOB::FakeBlob(box));
+    WERD_IT word_it(row->word_list());
+    word_it.add_after_then_move(new WERD(&blobs, 0, nullptr));
+    row->recalc_bounding_box();
+    ROW_IT row_it(block->row_list());
+    row_it.add_after_then_move(row);
+    block_it.add_after_then_move(block);
+  };
+  // The initials which the network does not mark as an image.
+  NeuralFindPlainInitials(lines, binary, &images);
+  // For each line the image which is an initial with that line as the first
+  // one beside it, or -1.
+  std::vector<int> line_initial(lines.size(), -1);
+  for (size_t i = 0; i < images.size(); ++i) {
+    const int line = images[i].initial_line;
+    if (line >= 0 && static_cast<size_t>(line) < lines.size() &&
+        line_initial[line] < 0) {
+      line_initial[line] = static_cast<int>(i);
+    } else {
+      images[i].initial_line = -1;
+    }
+    if (textord_neural_lines_debug > 1) {
+      tprintf("Image %zu: %.1f,%.1f,%.1f,%.1f", i, images[i].left,
+              images[i].top, images[i].right, images[i].bottom);
+      if (images[i].initial_line >= 0) {
+        tprintf(", initial before line %d", images[i].initial_line);
+      }
+      tprintf("\n");
+    }
+  }
+  // A line which lies inside an initial is the letter itself or a scrap of its
+  // ornament, which the network took for text: it is left out.
+  std::vector<bool> in_initial(lines.size(), false);
+  for (const NeuralImage &image : images) {
+    for (size_t i = 0; image.initial_line >= 0 && i < lines.size(); ++i) {
+      const NeuralLine &line = lines[i];
+      const float margin = 0.25f * (line.bottom - line.top);
+      if (line.left >= image.left - margin &&
+          line.right <= image.right + margin &&
+          line.top >= image.top - margin &&
+          line.bottom <= image.bottom + margin) {
+        in_initial[i] = true;
+        if (textord_neural_lines_debug > 1) {
+          tprintf("Line %zu lies inside an initial and is left out\n", i);
+        }
+      }
+    }
+  }
   for (size_t first = 0; first < lines.size();) {
+    // An initial is read directly before the first line beside it: its block
+    // comes before the block of that line, which starts with that line.
+    if (line_initial[first] >= 0) {
+      add_image_block(images[line_initial[first]]);
+    }
     size_t end = first + 1;
-    while (end < lines.size() && lines[end].block == lines[first].block) {
+    while (end < lines.size() && lines[end].block == lines[first].block &&
+           line_initial[end] < 0) {
       ++end;
     }
     TBOX block_box;
@@ -515,7 +590,7 @@ bool Tesseract::NeuralSegmentPage(PageSegMode pageseg_mode,
       const NeuralLine &line = lines[i];
       const TBOX box(clip_x(line.left), clip_y(line.bottom), clip_x(line.right),
                      clip_y(line.top));
-      if (box.width() < 2 || box.height() < 2) {
+      if (box.width() < 2 || box.height() < 2 || in_initial[i]) {
         continue;
       }
       if (textord_neural_lines_debug > 1) {
@@ -605,37 +680,15 @@ bool Tesseract::NeuralSegmentPage(PageSegMode pageseg_mode,
     first = end;
   }
   binary.destroy();
-  // Each image gets a block of its own after the text. The text lines inside
-  // an image are kept, because an image may show text.
+  // Each other image gets a block of its own after the text. The text lines
+  // inside an image are kept, because an image may show text.
   if (!block_it.empty()) {
     block_it.move_to_last();
   }
   for (const NeuralImage &image : images) {
-    const TBOX box(clip_x(image.left), clip_y(image.bottom),
-                   clip_x(image.right), clip_y(image.top));
-    if (box.width() < 2 || box.height() < 2) {
-      continue;
+    if (image.initial_line < 0) {
+      add_image_block(image);
     }
-    auto *block = new BLOCK("", true, 0, 0, box.left(), box.bottom(),
-                            box.right(), box.top());
-    block->pdblk.set_poly_block(new POLY_BLOCK(box, PT_FLOWING_IMAGE));
-    block->set_right_to_left(right_to_left());
-    block->set_re_rotation(re_rotation);
-    // A block which is not text has one row with one word.
-    int32_t xstarts[2] = {box.left(), box.right()};
-    double coeffs[3] = {0.0, 0.0, static_cast<double>(box.bottom())};
-    const float box_height = box.height();
-    auto *row = new ROW(1, xstarts, coeffs, box_height / 2.0f,
-                        box_height / 4.0f, box_height / 4.0f, 0, 1);
-    C_BLOB_LIST blobs;
-    C_BLOB_IT blob_it(&blobs);
-    blob_it.add_after_then_move(C_BLOB::FakeBlob(box));
-    WERD_IT word_it(row->word_list());
-    word_it.add_after_then_move(new WERD(&blobs, 0, nullptr));
-    row->recalc_bounding_box();
-    ROW_IT row_it(block->row_list());
-    row_it.add_after_then_move(row);
-    block_it.add_after_then_move(block);
   }
   // The skew of the page is that of the median of its wide lines.
   gradient_ = 0.0f;

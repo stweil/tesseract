@@ -222,6 +222,13 @@ public:
   PolyBlockType BlockType() const;
 
   /**
+   * Returns true if the current block is an initial (drop capital): the
+   * large first letter of the text of the block which follows it. Such a
+   * block has the type of an image and no text.
+   */
+  bool BlockIsDropcap() const;
+
+  /**
    * Returns the polygon outline of the current block. The returned Pta must
    * be ptaDestroy-ed after use. Note that the returned Pta lists the vertices
    * of the polygon, and the last edge is the line segment between the last
