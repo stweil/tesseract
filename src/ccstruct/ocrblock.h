@@ -77,6 +77,13 @@ public:
   void set_right_to_left(bool value) {
     right_to_left_ = value;
   }
+  /// Whether the block is an initial (drop capital) beside a text.
+  bool drop_cap() const {
+    return drop_cap_;
+  }
+  void set_drop_cap(bool value) {
+    drop_cap_ = value;
+  }
   /// return pitch
   int32_t fixed_pitch() const {
     return pitch;
@@ -187,6 +194,7 @@ public:
 private:
   bool proportional = false;       ///< proportional
   bool right_to_left_ = false;     ///< major script is right to left.
+  bool drop_cap_ = false;          ///< the block is an initial.
   int8_t kerning = 0;              ///< inter blob gap
   int16_t spacing = 0;             ///< inter word gap
   int16_t pitch = 0;               ///< pitch of non-props

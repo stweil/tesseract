@@ -2386,6 +2386,262 @@ int NeuralDropEdgeLines(int width, std::vector<NeuralLine> *lines) {
   return dropped;
 }
 
+// Height of an initial as a multiple of the height of a text line.
+const float kMinInitialHeight = 1.5f;
+const float kMaxInitialHeight = 12.0f;
+// Width of an initial as a multiple of its height.
+const float kMinInitialAspect = 0.5f;
+const float kMaxInitialAspect = 1.7f;
+// An initial of at least this many line heights has two lines beside it.
+const float kInitialTwoLines = 3.2f;
+
+int NeuralFindInitials(const std::vector<NeuralLine> &lines,
+                       std::vector<NeuralImage> *images) {
+  std::vector<float> heights;
+  heights.reserve(lines.size());
+  for (const NeuralLine &line : lines) {
+    heights.push_back(line.bottom - line.top);
+  }
+  const float line_height = lines.empty() ? 0.0f : Median(heights);
+  int num_initials = 0;
+  for (NeuralImage &image : *images) {
+    image.initial_line = -1;
+    const float width = image.right - image.left;
+    const float height = image.bottom - image.top;
+    if (line_height <= 0.0f || height < kMinInitialHeight * line_height ||
+        height > kMaxInitialHeight * line_height ||
+        width < kMinInitialAspect * height ||
+        width > kMaxInitialAspect * height) {
+      continue;
+    }
+    // The first and the last of the lines which start at the right edge.
+    int first = -1, last = -1, num_beside = 0;
+    bool other_text = false;
+    for (size_t i = 0; i < lines.size() && !other_text; ++i) {
+      const NeuralLine &line = lines[i];
+      const float y = (line.top + line.bottom) / 2;
+      const float x = (line.left + line.right) / 2;
+      if (y > image.top && y < image.bottom && x >= image.left &&
+          x <= image.right) {
+        // A line which lies inside the image is the letter or a scrap of
+        // the picture, but a line which reaches out of it is text.
+        other_text = line.left < image.left - line_height ||
+                     line.right > image.right + line_height;
+      } else if (y > image.top && y < image.bottom &&
+                 line.right <= image.left + 0.5f * line_height &&
+                 line.right > image.left - 4.0f * line_height) {
+        // Text to the left of the image.
+        other_text = true;
+      } else if (y > image.top - 0.3f * line_height &&
+                 y < image.bottom + 0.3f * line_height &&
+                 line.left > image.right - line_height &&
+                 line.left < image.right + 1.5f * line_height) {
+        ++num_beside;
+        if (first < 0 || line.top < lines[first].top) {
+          first = static_cast<int>(i);
+        }
+        if (last < 0 || line.top > lines[last].top) {
+          last = static_cast<int>(i);
+        }
+      }
+    }
+    if (other_text || num_beside < 1 ||
+        (num_beside < 2 && height >= kInitialTwoLines * line_height)) {
+      continue;
+    }
+    const float top_gap = lines[first].top - image.top;
+    const float foot_gap = image.bottom - lines[last].bottom;
+    const bool at_top = std::fabs(top_gap) <= line_height;
+    const bool in_frame = top_gap > 0.0f && top_gap <= 0.5f * height &&
+                          std::fabs(foot_gap) <= 0.75f * line_height &&
+                          num_beside >= 2;
+    if (at_top || in_frame) {
+      image.initial_line = first;
+      ++num_initials;
+    }
+  }
+  return num_initials;
+}
+
+// Height and width of a plain initial as multiples of the height of a text
+// line. No letter of the text is that high.
+const float kMinPlainInitialHeight = 1.6f;
+const float kMinPlainInitialWidth = 0.8f;
+// Largest number of lines beside a plain initial.
+const size_t kMaxPlainInitialLines = 12;
+// The text above lines which end their block tells where the margin is if it
+// is at most this many line heights above them and starts at most this many
+// line heights further left.
+const float kMaxMarginDistance = 8.0f;
+const float kMaxMarginIndent = 6.0f;
+
+int NeuralFindPlainInitials(const std::vector<NeuralLine> &lines, Pix *binary,
+                            std::vector<NeuralImage> *images) {
+  if (binary == nullptr || pixGetDepth(binary) != 1 || lines.size() < 3) {
+    return 0;
+  }
+  std::vector<float> heights;
+  heights.reserve(lines.size());
+  for (const NeuralLine &line : lines) {
+    heights.push_back(line.bottom - line.top);
+  }
+  const float line_height = Median(heights);
+  if (line_height <= 0.0f) {
+    return 0;
+  }
+  const int width = pixGetWidth(binary);
+  const int height = pixGetHeight(binary);
+  // Whether line b is the next line below line a in its block.
+  auto below = [&lines, line_height](size_t a, size_t b) {
+    return lines[b].block == lines[a].block && lines[b].top > lines[a].top &&
+           lines[b].top < lines[a].bottom + line_height;
+  };
+  int num_initials = 0;
+  for (size_t group = 0; group + 1 < lines.size(); ++group) {
+    // The lines which start where this one starts, one below the other. A
+    // letter with a slanted side moves the start a little from line to line.
+    size_t last = group;
+    float left = lines[group].left;
+    while (last + 1 < lines.size() && below(last, last + 1) &&
+           std::fabs(lines[last + 1].left - lines[group].left) <= line_height &&
+           (std::fabs(lines[last + 1].left - lines[group].left) <=
+                0.5f * line_height ||
+            std::fabs(lines[last + 1].left - lines[last].left) <=
+                0.5f * line_height)) {
+      ++last;
+      left = std::min(left, lines[last].left);
+    }
+    // The next line of the block, if it starts further left. The network may
+    // take a part of the letter for the start of a line beside it, so that
+    // the start goes left in steps: such lines are beside the letter, too.
+    size_t next = last + 1;
+    const bool indent = next < lines.size() && below(last, next) &&
+                        left - lines[next].left >= line_height;
+    if (indent) {
+      while (next + 1 < lines.size() && below(next, next + 1) &&
+             lines[next].left - lines[next + 1].left > 0.25f * line_height) {
+        ++next;
+      }
+      last = next - 1;
+    }
+    if (last == group || last - group + 1 > kMaxPlainInitialLines) {
+      continue;
+    }
+    float margin = 0.0f;
+    if (indent) {
+      if (lines[next].right <= left) {
+        continue;
+      }
+      margin = lines[next].left;
+    } else {
+      // The lines end their block, or only a catchword follows. The nearest
+      // text above them which starts further left tells where the margin is.
+      if (next < lines.size() && below(last, next) &&
+          lines[next].left < (lines[last].left + lines[last].right) / 2) {
+        continue;
+      }
+      int above = -1;
+      for (size_t i = 0; i < lines.size(); ++i) {
+        const NeuralLine &line = lines[i];
+        if ((line.top + line.bottom) / 2 < lines[group].top &&
+            lines[group].top - line.bottom <=
+                kMaxMarginDistance * line_height &&
+            line.right > left && left - line.left >= line_height &&
+            left - line.left <= kMaxMarginIndent * line_height &&
+            (above < 0 || line.bottom > lines[above].bottom)) {
+          above = static_cast<int>(i);
+        }
+      }
+      if (above < 0) {
+        continue;
+      }
+      margin = lines[above].left;
+    }
+    // The part of the page which holds the indent, with a margin.
+    const int x0 =
+        std::max(0, static_cast<int>(std::lround(margin - 0.3f * line_height)));
+    const int x1 =
+        std::min(width, static_cast<int>(std::lround(left + line_height)));
+    const int y0 = std::max(
+        0, static_cast<int>(std::lround(lines[group].top - line_height)));
+    const int y1 = std::min(
+        height,
+        static_cast<int>(std::lround(lines[last].bottom + 0.5f * line_height)));
+    if (x1 - x0 < 2 || y1 - y0 < 2) {
+      continue;
+    }
+    Box *window = boxCreate(x0, y0, x1 - x0, y1 - y0);
+    Pix *clipped = pixClipRectangle(binary, window, nullptr);
+    boxDestroy(&window);
+    Boxa *boxes = clipped != nullptr ? pixConnCompBB(clipped, 8) : nullptr;
+    pixDestroy(&clipped);
+    NeuralImage best;
+    int best_area = 0;
+    const int num_boxes = boxes != nullptr ? boxaGetCount(boxes) : 0;
+    for (int i = 0; i < num_boxes; ++i) {
+      l_int32 x, y, w, h;
+      boxaGetBoxGeometry(boxes, i, &x, &y, &w, &h);
+      if (h < kMinPlainInitialHeight * line_height ||
+          w < kMinPlainInitialWidth * line_height ||
+          x0 + x > left - 0.5f * line_height) {
+        continue;
+      }
+      // A part which reaches the edge belongs to something else, and one
+      // which reaches the right edge is joined to the text.
+      if (x == 0 || y == 0 || x + w == x1 - x0 || y + h == y1 - y0) {
+        continue;
+      }
+      if (y0 + y > lines[group].top + 0.6f * line_height ||
+          y0 + y + h > lines[last].bottom + 0.4f * line_height ||
+          w > kMaxInitialAspect * h || h > 2.5f * w) {
+        continue;
+      }
+      // A letter of a large word, which is a line of its own, is no initial:
+      // that line holds its centre and most of it. A line beside an initial
+      // may start within it.
+      const float center_x = x0 + x + 0.5f * w;
+      const float center_y = y0 + y + 0.5f * h;
+      bool in_line = false;
+      for (const NeuralLine &line : lines) {
+        const float overlap_x = std::min<float>(x0 + x + w, line.right) -
+                                std::max<float>(x0 + x, line.left);
+        const float overlap_y = std::min<float>(y0 + y + h, line.bottom) -
+                                std::max<float>(y0 + y, line.top);
+        if (center_x > line.left && center_x < line.right &&
+            center_y > line.top && center_y < line.bottom &&
+            overlap_x * overlap_y > 0.5f * w * h &&
+            line.right - line.left > 1.5f * w) {
+          in_line = true;
+          break;
+        }
+      }
+      if (in_line) {
+        continue;
+      }
+      if (w * h > best_area) {
+        best_area = w * h;
+        best.left = x0 + x;
+        best.top = y0 + y;
+        best.right = x0 + x + w;
+        best.bottom = y0 + y + h;
+      }
+    }
+    boxaDestroy(&boxes);
+    bool is_image = best_area == 0;
+    for (size_t i = 0; i < images->size() && !is_image; ++i) {
+      const NeuralImage &image = (*images)[i];
+      is_image = best.left < image.right && best.right > image.left &&
+                 best.top < image.bottom && best.bottom > image.top;
+    }
+    if (!is_image) {
+      best.initial_line = static_cast<int>(group);
+      images->push_back(best);
+      ++num_initials;
+    }
+  }
+  return num_initials;
+}
+
 bool NeuralLineFinder::FindLines(Pix *pix, std::vector<NeuralLine> *lines,
                                  float min_mask_fraction,
                                  std::vector<NeuralImage> *images) const {
@@ -2514,6 +2770,9 @@ bool NeuralLineFinder::FindLines(Pix *pix, std::vector<NeuralLine> *lines,
     sorted.push_back(std::move((*lines)[i]));
   }
   lines->swap(sorted);
+  if (images != nullptr) {
+    NeuralFindInitials(*lines, images);
+  }
   return true;
 }
 

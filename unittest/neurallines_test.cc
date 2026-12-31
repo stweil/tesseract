@@ -1154,6 +1154,150 @@ TEST_F(NeuralLinesTest, LoadsByteWeights) {
   EXPECT_FALSE(net.Load(few));
 }
 
+static NeuralImage MakeImage(float left, float top, float right, float bottom) {
+  NeuralImage image;
+  image.left = left;
+  image.top = top;
+  image.right = right;
+  image.bottom = bottom;
+  return image;
+}
+
+// An initial is an image with the first lines of a text beside it.
+TEST_F(NeuralLinesTest, FindsInitials) {
+  // A page with lines of 40 pixels height: a heading, four lines beside an
+  // initial of five line heights, and two lines below it.
+  std::vector<NeuralLine> lines;
+  lines.push_back(MakeLine(100, 100, 900, 140));
+  lines.push_back(MakeLine(310, 200, 900, 240));
+  lines.push_back(MakeLine(310, 250, 900, 290));
+  lines.push_back(MakeLine(310, 300, 900, 340));
+  lines.push_back(MakeLine(310, 350, 900, 390));
+  lines.push_back(MakeLine(100, 410, 900, 450));
+  lines.push_back(MakeLine(100, 460, 900, 500));
+  std::vector<NeuralImage> images;
+  images.push_back(MakeImage(100, 195, 300, 395));
+  // A picture with no line beside it.
+  images.push_back(MakeImage(400, 600, 600, 800));
+  EXPECT_EQ(NeuralFindInitials(lines, &images), 1);
+  EXPECT_EQ(images[0].initial_line, 1);
+  EXPECT_EQ(images[1].initial_line, -1);
+  // An initial in a frame which reaches above its first line.
+  images.assign(1, MakeImage(100, 142, 300, 395));
+  EXPECT_EQ(NeuralFindInitials(lines, &images), 1);
+  EXPECT_EQ(images[0].initial_line, 1);
+  // A picture which is too wide, and one which is too high.
+  images.assign(1, MakeImage(-250, 195, 300, 395));
+  images.push_back(MakeImage(100, 195, 300, 795));
+  EXPECT_EQ(NeuralFindInitials(lines, &images), 0);
+  EXPECT_EQ(images[0].initial_line, -1);
+  EXPECT_EQ(images[1].initial_line, -1);
+  // A picture with a caption beside its middle: the first line starts below
+  // the top, and the last one ends above the foot.
+  images.assign(1, MakeImage(100, 195, 300, 395));
+  std::vector<NeuralLine> caption = lines;
+  caption.erase(caption.begin() + 4);
+  caption.erase(caption.begin() + 1);
+  caption[1] = MakeLine(310, 260, 900, 300);
+  caption[2] = MakeLine(310, 310, 900, 350);
+  EXPECT_EQ(NeuralFindInitials(caption, &images), 0);
+  // Text to the left of the picture: it stands in a column of pictures or
+  // in the middle of a line.
+  std::vector<NeuralLine> column = lines;
+  column.push_back(MakeLine(20, 260, 95, 300));
+  EXPECT_EQ(NeuralFindInitials(column, &images), 0);
+  // A line which crosses the picture.
+  std::vector<NeuralLine> crossing = lines;
+  crossing.push_back(MakeLine(20, 280, 280, 320));
+  EXPECT_EQ(NeuralFindInitials(crossing, &images), 0);
+  EXPECT_EQ(images[0].initial_line, -1);
+  // A line inside the picture is the letter itself or a scrap.
+  std::vector<NeuralLine> inside = lines;
+  inside.push_back(MakeLine(120, 280, 280, 320));
+  EXPECT_EQ(NeuralFindInitials(inside, &images), 1);
+  EXPECT_EQ(images[0].initial_line, 1);
+  // A page without lines has no initials.
+  EXPECT_EQ(NeuralFindInitials(std::vector<NeuralLine>(), &images), 0);
+}
+
+// A plain initial is a large letter in the indent of the first lines of a
+// block.
+TEST_F(NeuralLinesTest, FindsPlainInitials) {
+  // Lines of 40 pixels height: one line, two lines which start 100 pixels
+  // further right, and two lines below them.
+  std::vector<NeuralLine> lines;
+  lines.push_back(MakeLine(100, 150, 900, 190));
+  lines.push_back(MakeLine(200, 200, 900, 240));
+  lines.push_back(MakeLine(200, 250, 900, 290));
+  lines.push_back(MakeLine(100, 300, 900, 340));
+  lines.push_back(MakeLine(100, 350, 900, 390));
+  Pix *page = pixCreate(1000, 500, 1);
+  // The text of the lines.
+  for (const NeuralLine &line : lines) {
+    pixRasterop(page, static_cast<int>(line.left) + 5,
+                static_cast<int>(line.top) + 5,
+                static_cast<int>(line.right - line.left) - 10, 30, PIX_SET,
+                nullptr, 0, 0);
+  }
+  // Nothing in the indent: the lines are a quotation.
+  std::vector<NeuralImage> images;
+  EXPECT_EQ(NeuralFindPlainInitials(lines, page, &images), 0);
+  // Two numbers of a list in the indent.
+  pixRasterop(page, 110, 205, 60, 30, PIX_SET, nullptr, 0, 0);
+  pixRasterop(page, 110, 255, 60, 30, PIX_SET, nullptr, 0, 0);
+  EXPECT_EQ(NeuralFindPlainInitials(lines, page, &images), 0);
+  EXPECT_TRUE(images.empty());
+  // A letter of 90 x 92 pixels in the indent.
+  pixRasterop(page, 105, 200, 90, 92, PIX_SET, nullptr, 0, 0);
+  EXPECT_EQ(NeuralFindPlainInitials(lines, page, &images), 1);
+  ASSERT_EQ(images.size(), 1u);
+  EXPECT_EQ(images[0].initial_line, 1);
+  EXPECT_FLOAT_EQ(images[0].left, 105.0f);
+  EXPECT_FLOAT_EQ(images[0].top, 200.0f);
+  EXPECT_FLOAT_EQ(images[0].right, 195.0f);
+  EXPECT_FLOAT_EQ(images[0].bottom, 292.0f);
+  // It is not added again if it is an image already.
+  EXPECT_EQ(NeuralFindPlainInitials(lines, page, &images), 0);
+  EXPECT_EQ(images.size(), 1u);
+  // It is the first letter of a large word if a line holds it.
+  images.clear();
+  std::vector<NeuralLine> word = lines;
+  word.push_back(MakeLine(100, 195, 400, 297));
+  word.back().block = 1;
+  EXPECT_EQ(NeuralFindPlainInitials(word, page, &images), 0);
+  // A part which is joined to the text of the first line is no letter.
+  images.clear();
+  pixRasterop(page, 195, 210, 10, 20, PIX_SET, nullptr, 0, 0);
+  EXPECT_EQ(NeuralFindPlainInitials(lines, page, &images), 0);
+  pixRasterop(page, 195, 210, 10, 20, PIX_CLR, nullptr, 0, 0);
+  // A line beside the letter may start within it.
+  std::vector<NeuralLine> steps = lines;
+  steps[2] = MakeLine(150, 250, 900, 290);
+  EXPECT_EQ(NeuralFindPlainInitials(steps, page, &images), 1);
+  EXPECT_EQ(images[0].initial_line, 1);
+  // A letter with a slanted side below a heading: three lines, each starts
+  // a little further left.
+  images.clear();
+  std::vector<NeuralLine> slanted = lines;
+  slanted[0] = MakeLine(400, 150, 800, 190);
+  slanted[1] = MakeLine(215, 200, 900, 240);
+  slanted[3] = MakeLine(185, 300, 900, 340);
+  slanted.push_back(MakeLine(100, 400, 900, 440));
+  EXPECT_EQ(NeuralFindPlainInitials(slanted, page, &images), 1);
+  EXPECT_EQ(images[0].initial_line, 1);
+  // Without the lines below them the line above them tells where the margin
+  // is.
+  images.clear();
+  lines.resize(3);
+  EXPECT_EQ(NeuralFindPlainInitials(lines, page, &images), 1);
+  EXPECT_EQ(images[0].initial_line, 1);
+  // A heading above them does not start further left: no indent.
+  images.clear();
+  lines[0] = MakeLine(300, 150, 700, 190);
+  EXPECT_EQ(NeuralFindPlainInitials(lines, page, &images), 0);
+  pixDestroy(&page);
+}
+
 // The network runs on images of any size and depth. A network which says
 // "line" everywhere gives one line which is the whole page, and a network
 // which never says so gives none.

@@ -853,6 +853,23 @@ char *TessBaseAPI::GetPAGEText(ETEXT_DESC *monitor, int /*page_number*/) {
       case PT_FLOWING_IMAGE:
       case PT_HEADING_IMAGE:
       case PT_PULLOUT_IMAGE: {
+        if (res_it->BlockIsDropcap()) {
+          // An initial is a text region without text lines, which is read
+          // before the text beside it.
+          reading_order_str << "\t\t\t\t<RegionRefIndexed " << "index=\""
+                            << rcnt << "\" " << "regionRef=\"r" << rcnt
+                            << "\"/>\n";
+          has_reading_order = true;
+          page_str << "\t\t<TextRegion id=\"r" << rcnt << "\" "
+                   << "type=\"drop-capital\" custom=\""
+                   << "readingOrder {index:" << rcnt << ";}\">\n";
+          page_str << "\t\t\t";
+          AddBoxToPAGE(res_it.get(), RIL_BLOCK, page_str);
+          page_str << "\t\t</TextRegion>\n";
+          rcnt++;
+          res_it->Next(RIL_BLOCK);
+          continue;
+        }
         // Handle all kinds of images.
         page_str << "\t\t<GraphicRegion id=\"r" << rcnt++ << "\">\n";
         page_str << "\t\t\t";
